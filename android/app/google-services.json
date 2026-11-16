@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "587744655545",
+    "project_id": "pulsesync-48c25",
+    "storage_bucket": "pulsesync-48c25.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:587744655545:android:ce07c138dcfa9c10088368",
+        "android_client_info": {
+          "package_name": "com.pulsesync.pulsesync_mobile"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "587744655545-2kr036redd9s2aoi9v3u8apuksd6hut4.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyCuo4HOVDHjSgdJZzUnafT79Z02dZz704w"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "587744655545-2kr036redd9s2aoi9v3u8apuksd6hut4.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
