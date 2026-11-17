@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import '../alerts/alert_store.dart';
+
 /// Returns a current Firebase ID token for the signed-in user, or null when
 /// no one is signed in.
 typedef IdTokenSource = Future<String?> Function();
@@ -43,6 +45,21 @@ class PulseSyncApi {
   /// Unregisters an FCM token, so alerts stop reaching it.
   Future<void> unregisterFcmToken(String token) =>
       _send('DELETE', '/v1/me/fcm-tokens', {'token': token});
+
+  /// Reports when this phone received alerts, for the per-hop latency of
+  /// Experiment 1. received_at is the phone's clock, in RFC 3339 UTC;
+  /// delivery says whether it includes starting the app (see [Delivery]).
+  Future<void> reportAlertReceipts(List<PendingReceipt> receipts) =>
+      _send('POST', '/v1/me/alert-receipts', {
+        'receipts': [
+          for (final r in receipts)
+            {
+              'alert_id': r.alertId,
+              'received_at': r.receivedAt.toUtc().toIso8601String(),
+              'delivery': r.delivery.name,
+            },
+        ],
+      });
 
   Future<void> _send(String method, String path, Object body) async {
     final idToken = await _idToken();

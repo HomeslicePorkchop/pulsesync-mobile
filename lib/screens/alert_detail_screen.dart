@@ -1,0 +1,79 @@
+import 'package:material_ui/material_ui.dart';
+import 'package:pulsesync_schemas/pulsesync_schemas.dart';
+
+import '../alerts/alert_text.dart';
+
+/// One alert: who, what, the threshold it crossed and when.
+class AlertDetailScreen extends StatelessWidget {
+  const AlertDetailScreen({super.key, required this.alert});
+
+  final Alert alert;
+
+  @override
+  Widget build(BuildContext context) {
+    final a = alert;
+    final hops = a.hops;
+    final critical = a.severity == Severity.SEVERITY_CRITICAL;
+    final colors = Theme.of(context).colorScheme;
+    return Scaffold(
+      appBar: AppBar(title: Text(severityLabel(a.severity))),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(24),
+          children: [
+            Text(
+              '${metricInfo(a.metric).name} ${formatValue(a.metric, a.value)}',
+              style: Theme.of(context).textTheme.headlineMedium
+                  ?.copyWith(color: critical ? colors.error : null),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              '${comparison(a)} the threshold of '
+              '${formatValue(a.metric, a.threshold)}'
+              '${a.hasWindow() ? ', averaged over ${a.window.seconds}s' : ''}',
+            ),
+            const SizedBox(height: 24),
+            _Row('Patient', a.patientId),
+            _Row('Severity', severityLabel(a.severity)),
+            // Each hop the alert passed, for spotting where time went.
+            for (final (label, set, at) in [
+              ('Measured', hops.hasSentAt(), hops.sentAt),
+              ('Ingested', hops.hasIngestedAt(), hops.ingestedAt),
+              ('Consumed', hops.hasConsumedAt(), hops.consumedAt),
+              ('Detected', hops.hasDetectedAt(), hops.detectedAt),
+              ('Dispatched', hops.hasDispatchedAt(), hops.dispatchedAt),
+              ('Received', hops.hasReceivedAt(), hops.receivedAt),
+            ])
+              if (set) _Row(label, formatTime(at.toDateTime())),
+            _Row('Alert ID', a.alertId),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _Row extends StatelessWidget {
+  const _Row(this.label, this.value);
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 6),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SizedBox(
+            width: 96,
+            child: Text(label, style: Theme.of(context).textTheme.labelLarge),
+          ),
+          // Not SelectableText: patient IDs shouldn't reach the clipboard.
+          Expanded(child: Text(value)),
+        ],
+      ),
+    );
+  }
+}

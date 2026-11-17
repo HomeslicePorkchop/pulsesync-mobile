@@ -1,19 +1,32 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
+import '../alerts/alert_store.dart';
+import '../alerts/alert_text.dart';
 import '../push/token_registrar.dart';
 
-/// Shown while signed in. It registers the device for alerts; the vital
-/// cards come later.
+/// Shown while signed in. It registers the device for alerts and lists the
+/// alerts received; the vital cards come later.
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
     super.key,
     required this.email,
     required this.registrar,
     required this.signOut,
+    required this.alerts,
+    required this.userId,
+    required this.alertsChanged,
+    required this.openAlert,
   });
 
   final String? email;
   final TokenRegistrar registrar;
+  final AlertStore alerts;
+  final String userId;
+
+  /// Fires when an alert arrives while the app is open.
+  final Listenable alertsChanged;
+  final void Function(Alert) openAlert;
 
   /// Signs out after the registrar has stopped.
   final Future<void> Function() signOut;
@@ -90,6 +103,15 @@ class _HomeScreenState extends State<HomeScreen> {
                     retry: widget.registrar.start,
                   ),
                 ),
+              const SizedBox(height: 16),
+              Expanded(
+                child: _AlertList(
+                  store: widget.alerts,
+                  userId: widget.userId,
+                  changed: widget.alertsChanged,
+                  open: widget.openAlert,
+                ),
+              ),
             ],
           ),
         ),
@@ -129,6 +151,77 @@ class _StatusCard extends StatelessWidget {
             ? TextButton(onPressed: retry, child: const Text('Retry'))
             : null,
       ),
+    );
+  }
+}
+
+/// The alerts received, newest first. Alerts that arrived in the background
+/// were saved by another isolate, so it reloads when the app comes back.
+class _AlertList extends StatefulWidget {
+  const _AlertList({
+    required this.store,
+    required this.userId,
+    required this.changed,
+    required this.open,
+  });
+
+  final AlertStore store;
+  final String userId;
+  final Listenable changed;
+  final void Function(Alert) open;
+
+  @override
+  State<_AlertList> createState() => _AlertListState();
+}
+
+class _AlertListState extends State<_AlertList> {
+  late final AppLifecycleListener _lifecycle;
+  List<Alert>? _alerts;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.changed.addListener(_load);
+    _lifecycle = AppLifecycleListener(onResume: _load);
+    _load();
+  }
+
+  @override
+  void dispose() {
+    widget.changed.removeListener(_load);
+    _lifecycle.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    final alerts = await widget.store.recent(widget.userId);
+    if (mounted) setState(() => _alerts = alerts);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final alerts = _alerts;
+    if (alerts == null) return const SizedBox.shrink();
+    if (alerts.isEmpty) {
+      return const Center(child: Text('No alerts yet.'));
+    }
+    final error = Theme.of(context).colorScheme.error;
+    return ListView.separated(
+      itemCount: alerts.length,
+      separatorBuilder: (_, _) => const Divider(height: 1),
+      itemBuilder: (context, i) {
+        final a = alerts[i];
+        return ListTile(
+          leading: Icon(
+            Icons.warning_amber_rounded,
+            color: a.severity == Severity.SEVERITY_CRITICAL ? error : null,
+          ),
+          title: Text(alertTitle(a)),
+          subtitle: Text(alertBody(a)),
+          trailing: Text(formatTime(a.hops.receivedAt.toDateTime())),
+          onTap: () => widget.open(a),
+        );
+      },
     );
   }
 }

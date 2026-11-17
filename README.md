@@ -19,6 +19,31 @@ flutter run --dart-define=API_BASE_URL=https://api.example.com
 
 A user can only register for alerts if they're in the backend's `staff` table; otherwise the app says the account isn't on the staff list.
 
+## Alert pushes
+
+The alert service (pulsesync-backend#10) sends each alert as a **data-only, high-priority** FCM message, so the app's code runs on arrival whether it's open, in the background or closed:
+
+| Data key | Value |
+| --- | --- |
+| `type` | `alert` |
+| `user_id` | the Firebase UID of the staff member it's for (the owner of the token it's sent to) |
+| `alert` | the `pulsesync.v1.Alert` in Protobuf binary, base64-encoded, with `hops` set up to `dispatched_at` |
+
+Don't add a `notification` block: the app shows the alert itself, on its high-priority "Critical alerts" channel, with the content hidden on a secure lock screen. As soon as its code runs, the app sets `hops.received_at` from the phone's clock. It then saves the alert for the signed-in user (a repeat delivery of the same `alert_id` to the same user is ignored) and shows it. A push whose `user_id` isn't the signed-in user is dropped unseen; this happens if the phone still has the previous user's token, say after an offline sign-out. So is any push while no one is signed in. The backend must send `user_id` (pulsesync-backend#10, #52) before this version of the app is used, or every alert is dropped; the app logs `alert push dropped: no or other recipient` when that happens. Signing out clears the alert notifications. The phone keeps alerts, reported or not, for 30 days.
+
+For Experiment 1's per-hop latency, the app reports each `received_at` with `POST /v1/me/alert-receipts` (pulsesync-backend#52), in batches of up to 100:
+
+```json
+{"receipts": [{"alert_id": "…", "received_at": "2026-11-16T09:30:00.250Z", "delivery": "foreground"}]}
+```
+
+- **`delivery`:** `foreground` if the push reached the running app. `background` if it went through FCM's background handler, whose time also includes starting a Dart isolate, and the app's process too if it wasn't running. Analyse the two separately.
+- **The endpoint must be idempotent:** the app and its background handler can send the same receipt twice. Keep the first `received_at` per user and `alert_id`.
+- **Unknown alert IDs** should be ignored and the batch answered with 2xx.
+- **Retries:** the app keeps receipts until a 2xx, and retries after anything except 400 or 422, including a 404 before the endpoint is deployed. A 400 or 422 means the batch is malformed: it's marked rejected so it can't block the receipts after it. So answer 400 or 422 only for a malformed body, never for a single unknown or unrelated ID.
+- **Clock:** `received_at` is the phone's clock, so keep the phone's automatic time on for experiment runs.
+- **Known risk:** on Android, firebase_messaging passes foreground pushes through `LiveData.postValue`, which keeps only the latest value. Pushes that arrive within a few milliseconds of each other while the app is open can lose all but the last, so burst runs should count missing receipts.
+
 ## Checks
 
 ```sh

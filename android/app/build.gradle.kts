@@ -7,12 +7,16 @@ plugins {
 
 android {
     namespace = "com.pulsesync.pulsesync_mobile"
-    compileSdk = flutter.compileSdkVersion
+    // androidx.core 1.19 (from flutter_local_notifications) needs 37 to
+    // compile against; targetSdk, which sets runtime behaviour, stays put.
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        // flutter_local_notifications needs it, scheduled notifications or not.
+        isCoreLibraryDesugaringEnabled = true
     }
 
     defaultConfig {
@@ -47,4 +51,8 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.4")
 }

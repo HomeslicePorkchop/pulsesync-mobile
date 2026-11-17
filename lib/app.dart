@@ -5,16 +5,25 @@ import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:http/http.dart' as http;
 import 'package:material_ui/material_ui.dart';
 
+import 'package:pulsesync_schemas/pulsesync_schemas.dart';
+
+import 'alerts/alert_receiver.dart';
+import 'alerts/alert_store.dart';
+import 'alerts/alerts.dart';
+import 'alerts/receipt_reporter.dart';
 import 'api/api_client.dart';
+import 'api/id_token.dart';
 import 'config.dart';
 import 'push/token_registrar.dart';
+import 'screens/alert_detail_screen.dart';
 import 'screens/home_screen.dart';
 import 'screens/sign_in_screen.dart';
 
 class PulseSyncApp extends StatelessWidget {
-  const PulseSyncApp({super.key, required this.config});
+  const PulseSyncApp({super.key, required this.config, required this.alerts});
 
   final AppConfigResult config;
+  final Alerts alerts;
 
   @override
   Widget build(BuildContext context) {
@@ -26,7 +35,7 @@ class PulseSyncApp extends StatelessWidget {
         brightness: Brightness.dark,
       ),
       home: switch (config) {
-        AppConfigOk(:final config) => _AuthGate(config: config),
+        AppConfigOk(:final config) => _AuthGate(config: config, alerts: alerts),
         AppConfigError(:final problem) => _ConfigErrorScreen(problem: problem),
       },
     );
@@ -34,11 +43,13 @@ class PulseSyncApp extends StatelessWidget {
 }
 
 /// Shows the sign-in screen or, for the signed-in user, the home screen with
-/// a token registrar of their own.
+/// a token registrar and receipt reporter of their own. It also handles
+/// alerts that arrive while the app is open, and notification taps.
 class _AuthGate extends StatefulWidget {
-  const _AuthGate({required this.config});
+  const _AuthGate({required this.config, required this.alerts});
 
   final AppConfig config;
+  final Alerts alerts;
 
   @override
   State<_AuthGate> createState() => _AuthGateState();
@@ -48,8 +59,13 @@ class _AuthGateState extends State<_AuthGate> {
   final _auth = FirebaseAuth.instance;
   final _client = http.Client();
   late final StreamSubscription<User?> _users;
+  late final StreamSubscription<ForegroundPush> _pushes;
+  late final StreamSubscription<String> _taps;
+  late final AppLifecycleListener _lifecycle;
+  final _alertsChanged = ValueNotifier(0);
   User? _user;
   TokenRegistrar? _registrar;
+  ReceiptReporter? _reporter;
 
   /// The last signed-out user's stop, which the next registrar waits for.
   Future<void>? _lastStop;
@@ -58,7 +74,14 @@ class _AuthGateState extends State<_AuthGate> {
   void initState() {
     super.initState();
     _user = _auth.currentUser;
-    _registrar = _user == null ? null : _registrarFor(_user!);
+    if (_user case final user?) _startSession(user);
+    _pushes = widget.alerts.pushes.listen(_onForegroundPush);
+    _taps = widget.alerts.taps.listen(_openAlertId);
+    // Receipts saved by the background handler while offline.
+    _lifecycle = AppLifecycleListener(onResume: () => _reporter?.report());
+    if (widget.alerts.launchAlertId case final id?) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _openAlertId(id));
+    }
     _users = _auth.authStateChanges().listen((user) {
       if (user?.uid == _user?.uid) return;
       // Signed out elsewhere (such as a revoked session): stop sending this
@@ -66,10 +89,15 @@ class _AuthGateState extends State<_AuthGate> {
       if (_registrar case final old?) {
         old.stop();
         _lastStop = old.stopped;
+        // The old user's alerts leave the screen and the notification shade.
+        if (mounted) Navigator.of(context).popUntil((route) => route.isFirst);
+        unawaited(_quietly(widget.alerts.display.cancelAll()));
       }
       setState(() {
         _user = user;
-        _registrar = user == null ? null : _registrarFor(user);
+        _registrar = null;
+        _reporter = null;
+        if (user != null) _startSession(user);
       });
     });
   }
@@ -77,18 +105,65 @@ class _AuthGateState extends State<_AuthGate> {
   @override
   void dispose() {
     _users.cancel();
+    _pushes.cancel();
+    _taps.cancel();
+    _lifecycle.dispose();
+    _alertsChanged.dispose();
     _client.close();
     super.dispose();
   }
 
-  TokenRegistrar _registrarFor(User user) => TokenRegistrar(
-    api: PulseSyncApi(
+  void _startSession(User user) {
+    final api = PulseSyncApi(
       client: _client,
       baseUrl: widget.config.apiBaseUrl,
-      idToken: () => user.getIdToken(),
-    ),
-    tokens: FirebasePushTokens(FirebaseMessaging.instance),
-    after: _lastStop,
+      idToken: boundIdToken(_auth, user),
+    );
+    _registrar = TokenRegistrar(
+      api: api,
+      tokens: FirebasePushTokens(FirebaseMessaging.instance),
+      after: _lastStop,
+    );
+    _reporter = ReceiptReporter(
+      queue: widget.alerts.store,
+      api: api,
+      userId: user.uid,
+    );
+    unawaited(_reporter!.report());
+  }
+
+  Future<void> _onForegroundPush(ForegroundPush push) => _quietly(() async {
+    final alert =
+        await AlertReceiver(
+          store: widget.alerts.store,
+          display: widget.alerts.display,
+          userId: () => _user?.uid,
+        ).handle(
+          push.data,
+          receivedAt: push.receivedAt,
+          delivery: Delivery.foreground,
+        );
+    if (alert == null) return;
+    _alertsChanged.value++;
+    await _reporter?.report();
+  }());
+
+  Future<void> _openAlertId(String alertId) => _quietly(() async {
+    final uid = _user?.uid;
+    if (uid == null) return;
+    final alert = await widget.alerts.store.byId(uid, alertId);
+    // Not if the user changed while it was looked up.
+    if (alert != null && mounted && _user?.uid == uid) _openAlert(alert);
+  }());
+
+  /// Runs work whose failure the user can't act on. Only the error's type
+  /// is logged: alerts carry patient data.
+  static Future<void> _quietly(Future<void> work) => work.catchError(
+    (Object e) => debugPrint('alert handling failed: ${e.runtimeType}'),
+  );
+
+  void _openAlert(Alert alert) => Navigator.of(context).push(
+    MaterialPageRoute<void>(builder: (_) => AlertDetailScreen(alert: alert)),
   );
 
   @override
@@ -105,6 +180,10 @@ class _AuthGateState extends State<_AuthGate> {
       email: user.email,
       registrar: _registrar!,
       signOut: _auth.signOut,
+      alerts: widget.alerts.store,
+      userId: user.uid,
+      alertsChanged: _alertsChanged,
+      openAlert: _openAlert,
     );
   }
 }
