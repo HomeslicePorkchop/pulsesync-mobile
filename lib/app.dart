@@ -13,6 +13,8 @@ import 'alerts/alerts.dart';
 import 'alerts/receipt_reporter.dart';
 import 'api/api_client.dart';
 import 'api/id_token.dart';
+import 'live/live_feed.dart';
+import 'live/live_ward.dart';
 import 'config.dart';
 import 'push/token_registrar.dart';
 import 'screens/alert_detail_screen.dart';
@@ -67,6 +69,10 @@ class _AuthGateState extends State<_AuthGate> {
   TokenRegistrar? _registrar;
   ReceiptReporter? _reporter;
 
+  /// The signed-in user's API client and live-feed maker.
+  PulseSyncApi? _api;
+  LiveFeedFactory? _createFeed;
+
   /// The last signed-out user's stop, which the next registrar waits for.
   Future<void>? _lastStop;
 
@@ -97,6 +103,8 @@ class _AuthGateState extends State<_AuthGate> {
         _user = user;
         _registrar = null;
         _reporter = null;
+        _api = null;
+        _createFeed = null;
         if (user != null) _startSession(user);
       });
     });
@@ -114,11 +122,22 @@ class _AuthGateState extends State<_AuthGate> {
   }
 
   void _startSession(User user) {
-    final api = PulseSyncApi(
+    final idToken = boundIdToken(_auth, user);
+    final api = _api = PulseSyncApi(
       client: _client,
       baseUrl: widget.config.apiBaseUrl,
-      idToken: boundIdToken(_auth, user),
+      idToken: idToken,
     );
+    final url = liveUrl(widget.config.apiBaseUrl);
+    _createFeed =
+        ({required onData, required onStatus, required onSubscribed}) =>
+            LiveFeed(
+              url: url,
+              getToken: (forceRefresh) => idToken(forceRefresh: forceRefresh),
+              onData: onData,
+              onStatus: onStatus,
+              onSubscribed: onSubscribed,
+            );
     _registrar = TokenRegistrar(
       api: api,
       tokens: FirebasePushTokens(FirebaseMessaging.instance),
@@ -184,6 +203,8 @@ class _AuthGateState extends State<_AuthGate> {
       userId: user.uid,
       alertsChanged: _alertsChanged,
       openAlert: _openAlert,
+      api: _api!,
+      createFeed: _createFeed!,
     );
   }
 }
