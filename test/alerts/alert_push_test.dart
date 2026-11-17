@@ -2,11 +2,18 @@ import 'dart:convert';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pulsesync_mobile/alerts/alert_push.dart';
+import 'package:pulsesync_mobile/alerts/alert_text.dart';
 import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
 import 'fixtures.dart';
 
 void main() {
+  test('an alert pushed without its reading decodes as one', () {
+    final alert = decodeAlertPush(pushFor(pushedAlert()))!;
+    expect(hasReading(alert), isFalse);
+    expect(alertTitle(alert), 'Critical: SpO₂ alert');
+  });
+
   test('decodes an alert push', () {
     final alert = decodeAlertPush(pushFor(sampleAlert()));
 

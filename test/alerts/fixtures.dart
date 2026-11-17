@@ -5,7 +5,9 @@ import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
 final t0 = DateTime.utc(2026, 11, 16, 9, 30);
 
-/// An alert as the alert service sends it: hops up to dispatched_at.
+/// An alert with its patient and reading, as the app will have it once it
+/// can fetch an alert's details (pulsesync-backend#39); hops up to
+/// dispatched_at.
 Alert sampleAlert({String id = 'alert-1', String patient = 'sim-pat-00001'}) =>
     Alert(
       alertId: id,
@@ -24,6 +26,25 @@ Alert sampleAlert({String id = 'alert-1', String patient = 'sim-pat-00001'}) =>
         ),
       ),
     );
+
+/// An alert as the alert service sends it: built only from the fields it
+/// pushes (pulsesync-backend `internal/alerts/fcm.go`, `newMessage`), so a
+/// field added to [sampleAlert] can't creep in. No patient, value or
+/// threshold: those don't go through Google.
+Alert pushedAlert({String id = 'alert-1'}) => Alert(
+  alertId: id,
+  severity: Severity.SEVERITY_CRITICAL,
+  metric: Metric.METRIC_SPO2,
+  hops: HopTimestamps(
+    sentAt: Timestamp.fromDateTime(t0),
+    detectedAt: Timestamp.fromDateTime(
+      t0.add(const Duration(milliseconds: 40)),
+    ),
+    dispatchedAt: Timestamp.fromDateTime(
+      t0.add(const Duration(milliseconds: 60)),
+    ),
+  ),
+);
 
 Map<String, dynamic> pushFor(Alert alert, {String to = 'nurse-a'}) => {
   'type': 'alert',

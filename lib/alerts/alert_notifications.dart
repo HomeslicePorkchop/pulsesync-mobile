@@ -72,7 +72,9 @@ class LocalNotificationsDisplay implements AlertDisplay {
         importance: Importance.max,
         priority: Priority.max,
         category: AndroidNotificationCategory.alarm,
-        // Hides the patient and vitals on a secure lock screen.
+        // Private: a secure lock screen shows only that there's an alert.
+        // Pushes carry no patient or reading today (pulsesync-backend#42),
+        // but the text will once the app fetches the details (#39).
         visibility: NotificationVisibility.private,
         when: alert.hops.receivedAt.toDateTime().millisecondsSinceEpoch,
       ),
