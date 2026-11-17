@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import '../alerts/alert_store.dart';
+import 'models.dart';
 
 /// Returns a current Firebase ID token for the signed-in user, or null when
 /// no one is signed in.
@@ -11,11 +12,14 @@ typedef IdTokenSource = Future<String?> Function();
 /// A failed API request. [code] is the API's error code (such as
 /// "forbidden"), or null when the response didn't have one.
 class ApiException implements Exception {
-  const ApiException(this.status, this.code, this.message);
+  const ApiException(this.status, this.code, this.message, {this.retryAfter});
 
   final int status;
   final String? code;
   final String message;
+
+  /// How long a 429 (or 503) asked the client to wait, if it said.
+  final Duration? retryAfter;
 
   @override
   String toString() => 'ApiException($status, $code): $message';
@@ -61,21 +65,105 @@ class PulseSyncApi {
         ],
       });
 
-  Future<void> _send(String method, String path, Object body) async {
+  /// The patients and wards the user follows.
+  Future<Follows> follows() async =>
+      Follows.fromJson(await _json('GET', ['v1', 'me', 'follows']));
+
+  /// Replaces what the user follows; returns what's now stored.
+  Future<Follows> setFollows(Follows follows) async => Follows.fromJson(
+    await _json('PUT', ['v1', 'me', 'follows'], body: follows.toJson()),
+  );
+
+  Future<List<Ward>> wards() async => [
+    for (final w in _list(await _json('GET', ['v1', 'wards']), 'wards'))
+      Ward.fromJson(w),
+  ];
+
+  Future<List<Patient>> patients() async => [
+    for (final p in _list(await _json('GET', ['v1', 'patients']), 'patients'))
+      Patient.fromJson(p),
+  ];
+
+  /// The alert rules in force for a patient.
+  Future<List<Threshold>> thresholds(String patientId) async => [
+    for (final r in _list(
+      await _json('GET', ['v1', 'patients', patientId, 'thresholds']),
+      'thresholds',
+    ))
+      Threshold.fromJson(r),
+  ];
+
+  /// A patient's vitals from `from` up to now, in buckets the API picks.
+  Future<HistoryReply> history(String patientId, DateTime from) async =>
+      HistoryReply.fromJson(
+        await _json(
+          'GET',
+          ['v1', 'patients', patientId, 'telemetry'],
+          query: {'from': from.toUtc().toIso8601String()},
+        ),
+      );
+
+  Future<void> _send(String method, String path, Object body) => _json(
+    method,
+    path.split('/').where((s) => s.isNotEmpty).toList(),
+    body: body,
+  );
+
+  /// Sends a request to the path's segments (each URL-encoded) and returns
+  /// the decoded JSON body, or null for an empty one.
+  Future<Object?> _json(
+    String method,
+    List<String> segments, {
+    Object? body,
+    Map<String, String>? query,
+  }) async {
+    // Segments are percent-encoded, but "." and ".." aren't: as an ID they
+    // would move the request to another path.
+    if (segments.any((s) => s == '.' || s == '..' || s.isEmpty)) {
+      throw ArgumentError.value(
+        segments.join('/'),
+        'segments',
+        'bad path segment',
+      );
+    }
     final idToken = await _idToken();
     if (idToken == null) {
       throw const ApiException(401, 'unauthenticated', 'no one is signed in');
     }
-    final request =
-        http.Request(method, _baseUrl.replace(path: '${_baseUrl.path}$path'))
-          ..headers['Authorization'] = 'Bearer $idToken'
-          ..headers['Content-Type'] = 'application/json'
-          ..body = jsonEncode(body);
+    final url = _baseUrl.replace(
+      pathSegments: [
+        ..._baseUrl.pathSegments.where((s) => s.isNotEmpty),
+        ...segments,
+      ],
+      queryParameters: query,
+    );
+    final request = http.Request(method, url)
+      ..headers['Authorization'] = 'Bearer $idToken';
+    if (body != null) {
+      request
+        ..headers['Content-Type'] = 'application/json'
+        ..body = jsonEncode(body);
+    }
     final response = await http.Response.fromStream(
       await _client.send(request).timeout(timeout),
     ).timeout(timeout);
-    if (response.statusCode >= 200 && response.statusCode < 300) return;
-    throw _errorFrom(response);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw _errorFrom(response);
+    }
+    if (response.body.isEmpty) return null;
+    try {
+      return jsonDecode(response.body);
+    } on FormatException {
+      throw ApiException(response.statusCode, null, 'the API sent a bad reply');
+    }
+  }
+
+  static List<Map<String, dynamic>> _list(Object? json, String key) {
+    final items = json is Map<String, dynamic> ? json[key] : null;
+    if (items is! List) {
+      throw ApiException(200, null, 'the API sent a bad reply');
+    }
+    return items.whereType<Map<String, dynamic>>().toList();
   }
 
   static ApiException _errorFrom(http.Response response) {
@@ -88,6 +176,7 @@ class PulseSyncApi {
           response.statusCode,
           body['error'] as String,
           body['message'] as String,
+          retryAfter: _retryAfter(response),
         );
       }
     } on FormatException {
@@ -97,6 +186,13 @@ class PulseSyncApi {
       response.statusCode,
       null,
       'the API replied ${response.statusCode}',
+      retryAfter: _retryAfter(response),
     );
+  }
+
+  /// Retry-After in seconds (Kong's form); null if absent or another form.
+  static Duration? _retryAfter(http.Response response) {
+    final s = int.tryParse(response.headers['retry-after']?.trim() ?? '');
+    return s == null || s < 0 ? null : Duration(seconds: s);
   }
 }

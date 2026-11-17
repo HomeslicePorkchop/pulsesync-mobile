@@ -3,10 +3,13 @@ import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
 import '../alerts/alert_store.dart';
 import '../alerts/alert_text.dart';
+import '../api/api_client.dart';
+import '../live/live_ward.dart';
 import '../push/token_registrar.dart';
+import 'patients_screen.dart';
 
-/// Shown while signed in. It registers the device for alerts and lists the
-/// alerts received; the vital cards come later.
+/// Shown while signed in, in two tabs: the followed patients' live cards,
+/// and the alerts this phone received (it registers for them on start).
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
     super.key,
@@ -17,10 +20,14 @@ class HomeScreen extends StatefulWidget {
     required this.userId,
     required this.alertsChanged,
     required this.openAlert,
+    required this.api,
+    required this.createFeed,
   });
 
   final String? email;
   final TokenRegistrar registrar;
+  final PulseSyncApi api;
+  final LiveFeedFactory createFeed;
   final AlertStore alerts;
   final String userId;
 
@@ -37,6 +44,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   bool _signingOut = false;
+  int _tab = 0;
 
   @override
   void initState() {
@@ -59,18 +67,47 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Widget get _signOutButton => TextButton(
+    onPressed: _signingOut ? null : _signOut,
+    child: const Text('Sign out'),
+  );
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('PulseSync'),
-        actions: [
-          TextButton(
-            onPressed: _signingOut ? null : _signOut,
-            child: const Text('Sign out'),
+      body: IndexedStack(
+        index: _tab,
+        children: [
+          PatientsScreen(
+            api: widget.api,
+            createFeed: widget.createFeed,
+            actions: [_signOutButton],
+          ),
+          _alertsTab(context),
+        ],
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tab,
+        onDestinationSelected: (i) => setState(() => _tab = i),
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.monitor_heart_outlined),
+            selectedIcon: Icon(Icons.monitor_heart),
+            label: 'Patients',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.notifications_outlined),
+            selectedIcon: Icon(Icons.notifications),
+            label: 'Alerts',
           ),
         ],
       ),
+    );
+  }
+
+  Widget _alertsTab(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Alerts'), actions: [_signOutButton]),
       body: SafeArea(
         child: Padding(
           padding: const EdgeInsets.all(24),

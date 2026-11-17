@@ -5,12 +5,14 @@ void main() {
   late String? current;
   late Map<String, dynamic>? claims;
   late int fetches;
+  bool? lastForce;
 
   Future<String?> token() => sessionIdToken(
     uid: 'nurse-a',
     currentUid: () => current,
-    fetch: () async {
+    fetch: (forceRefresh) async {
       fetches++;
+      lastForce = forceRefresh;
       return (token: 'id-token', claims: claims);
     },
   )();
@@ -50,5 +52,20 @@ void main() {
   test('returns nothing for a token without claims', () async {
     claims = null;
     expect(await token(), isNull);
+  });
+
+  test('passes a forced refresh through', () async {
+    final source = sessionIdToken(
+      uid: 'nurse-a',
+      currentUid: () => 'nurse-a',
+      fetch: (forceRefresh) async {
+        lastForce = forceRefresh;
+        return (token: 't', claims: {'user_id': 'nurse-a'});
+      },
+    );
+    await source(forceRefresh: true);
+    expect(lastForce, isTrue);
+    await source();
+    expect(lastForce, isFalse);
   });
 }
