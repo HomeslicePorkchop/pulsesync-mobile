@@ -34,4 +34,24 @@ void main() {
     expect(alertTitle(sampleAlert()), 'Critical: SpO₂ 88%');
     expect(alertBody(sampleAlert()), 'Patient sim-pat-00001, below 90%');
   });
+
+  // What the alert service sends (pulsesync-backend#10): no patient or
+  // reading, so no "0%" or empty patient anywhere.
+  test('an alert without its reading reads as a generic alert', () {
+    expect(alertTitle(pushedAlert()), 'Critical: SpO₂ alert');
+    expect(
+      alertBody(pushedAlert()),
+      'Check the dashboard for the patient and reading',
+    );
+  });
+
+  testWidgets('the detail screen shows no made-up reading', (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(home: AlertDetailScreen(alert: pushedAlert())),
+    );
+    expect(find.text('SpO₂ alert'), findsOneWidget);
+    expect(find.textContaining('0%'), findsNothing);
+    expect(find.text('Patient'), findsNothing);
+    expect(find.text('Dispatched'), findsOneWidget);
+  });
 }

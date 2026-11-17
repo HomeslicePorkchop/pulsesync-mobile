@@ -3,7 +3,7 @@ import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
 import '../alerts/alert_text.dart';
 
-/// One alert: who, what, the threshold it crossed and when.
+/// One alert: who, what, the threshold it crossed (when known) and when.
 class AlertDetailScreen extends StatelessWidget {
   const AlertDetailScreen({super.key, required this.alert});
 
@@ -22,18 +22,24 @@ class AlertDetailScreen extends StatelessWidget {
           padding: const EdgeInsets.all(24),
           children: [
             Text(
-              '${metricInfo(a.metric).name} ${formatValue(a.metric, a.value)}',
+              hasReading(a)
+                  ? '${metricInfo(a.metric).name} '
+                        '${formatValue(a.metric, a.value)}'
+                  : '${metricInfo(a.metric).name} alert',
               style: Theme.of(context).textTheme.headlineMedium
                   ?.copyWith(color: critical ? colors.error : null),
             ),
             const SizedBox(height: 4),
             Text(
-              '${comparison(a)} the threshold of '
-              '${formatValue(a.metric, a.threshold)}'
-              '${a.hasWindow() ? ', averaged over ${a.window.seconds}s' : ''}',
+              hasReading(a)
+                  ? '${comparison(a)} the threshold of '
+                        '${formatValue(a.metric, a.threshold)}'
+                        '${a.hasWindow() ? ', averaged over ${a.window.seconds}s' : ''}'
+                  : "The patient and reading aren't sent to phones. "
+                        'Check the dashboard for them.',
             ),
             const SizedBox(height: 24),
-            _Row('Patient', a.patientId),
+            if (hasReading(a)) _Row('Patient', a.patientId),
             _Row('Severity', severityLabel(a.severity)),
             // Each hop the alert passed, for spotting where time went.
             for (final (label, set, at) in [
