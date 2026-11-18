@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import '../api/api_client.dart';
+import 'token_cleanup.dart';
 
 /// This device's FCM token and notification permission.
 abstract class PushTokens {
@@ -50,6 +51,69 @@ class FirebasePushTokens implements PushTokens {
   Future<void> deleteToken() => _messaging.deleteToken();
 }
 
+/// Keeps fetches and deletes of the token apart: [getToken] waits for every
+/// delete still running, and [deleteToken] for every fetch. A caller's
+/// timeout only stops Dart waiting; the native call runs on, and a token
+/// fetched while a delete runs can be the one about to be deleted, which
+/// would then be registered dead.
+class OrderedPushTokens implements PushTokens {
+  OrderedPushTokens(this._inner);
+
+  final PushTokens _inner;
+  Future<void>? _deleting;
+  Future<void>? _fetching;
+
+  @override
+  Future<bool> requestPermission() => _inner.requestPermission();
+
+  /// Not time-limited here, which would let a slow delete land on the token
+  /// returned; callers bound the whole call instead.
+  @override
+  Future<String?> getToken() async {
+    // Including deletes begun while it waited.
+    for (var d = _deleting; d != null; d = _deleting) {
+      await d;
+    }
+    // Synchronously from here on, so no delete can start in between.
+    final fetch = _inner.getToken();
+    _track(fetch, () => _fetching, (f) => _fetching = f);
+    return fetch;
+  }
+
+  @override
+  Stream<String> get onTokenRefresh => _inner.onTokenRefresh;
+
+  @override
+  Future<void> deleteToken() {
+    // A fetch begun before it, which may still be minting a token; no new
+    // one starts while this is pending.
+    final fetching = _fetching;
+    final delete = fetching == null
+        ? _inner.deleteToken()
+        : fetching.then((_) => _inner.deleteToken());
+    _track(delete, () => _deleting, (d) => _deleting = d);
+    return delete;
+  }
+
+  /// Adds op to the calls of its kind still running, which settle (never
+  /// fail) once it and every one before it has finished: one Dart gave up
+  /// on may still be running after a later one has finished.
+  static void _track(
+    Future<void> op,
+    Future<void>? Function() running,
+    void Function(Future<void>?) setRunning,
+  ) {
+    final settled = Future.wait<void>([
+      ?running(),
+      op.catchError((Object _) {}),
+    ]);
+    setRunning(settled);
+    settled.whenComplete(() {
+      if (identical(running(), settled)) setRunning(null);
+    });
+  }
+}
+
 /// Where registering this device's token has got to.
 sealed class RegistrationStatus {
   const RegistrationStatus();
@@ -73,23 +137,30 @@ class RegistrationFailed extends RegistrationStatus {
 
 /// Keeps this device's FCM token registered with the backend while a user
 /// is signed in: registers it on [start], re-registers it when FCM rotates
-/// it, and unregisters it on [stop].
+/// it, and unregisters it on [stop]. A stop records the token's delete as
+/// owed in [PendingDelete] until it succeeds; [TokenCleanup] retries it
+/// while no one is signed in, and the next [start] before fetching a token.
 ///
 /// Starts, rotations and the stop run one at a time, so a stop waits for a
 /// registration in flight and can undo it.
 class TokenRegistrar {
+  /// tokens should be an [OrderedPushTokens], so a delete that timed out
+  /// can't land on the token fetched after it.
+  ///
   /// Pass the previous user's registrar's [stopped] as after: the device
   /// has one token, so that registrar's late unregister and delete must
   /// land before this one registers it.
   TokenRegistrar({
     required this._api,
     required this._tokens,
+    required this._pending,
     Future<void>? after,
     this.stopTimeout = const Duration(seconds: 20),
   }) : _queue = (after ?? Future.value()).catchError((Object _) {});
 
   final PulseSyncApi _api;
   final PushTokens _tokens;
+  final PendingDelete _pending;
 
   /// How long [stop] waits before letting sign-out go ahead regardless.
   final Duration stopTimeout;
@@ -123,6 +194,9 @@ class TokenRegistrar {
   /// while the ID token is still valid. Calling it again returns what the
   /// first call did, so a retried sign-out doesn't wait again.
   Future<void> stop() {
+    // At once, not queued: a start on a dead network can hold the queue for
+    // longer than sign-out waits, and the app may be killed meanwhile (#4).
+    if (!_stopped) unawaited(_quietly(_pending.mark()));
     _stopped = true;
     _stopping ??= () async {
       await _refreshes?.cancel();
@@ -147,6 +221,8 @@ class TokenRegistrar {
         onTimeout: () => false,
       );
       if (_stopped) return;
+      await _settleOwedDelete();
+      if (_stopped) return;
       _refreshes ??= _tokens.onTokenRefresh.listen(_onRefresh);
       final token = await _tokens.getToken().timeout(_api.timeout);
       if (_stopped) return;
@@ -163,10 +239,38 @@ class TokenRegistrar {
     }
   }
 
-  void _onRefresh(String token) => _serially(() async {
-    // FCM also reports the first token it issues, which start registers.
-    if (_stopped || token == _registered) return;
+  /// Deletes the token an earlier sign-out couldn't, so this user gets a
+  /// new one, which the backend can't map to anyone else. Done here, in
+  /// this registrar's queue, it can't race this user's registration, and
+  /// it settles the delete even if the registration then fails (#4).
+  Future<void> _settleOwedDelete() async {
     try {
+      if (!await _pending.isPending()) return;
+      await _tokens.deleteToken().timeout(_api.timeout);
+    } catch (_) {
+      // getToken waits for a delete still running; registering the token
+      // clears the marker in any case.
+      return;
+    }
+    // A stop that began meanwhile owes a delete of its own.
+    if (!_stopped) await _quietly(_pending.clear());
+  }
+
+  void _onRefresh(String reported) => _serially(() async {
+    // FCM also reports the first token it issues, which start registers.
+    if (_stopped || reported == _registered) return;
+    try {
+      // Fetched rather than taken as reported, so it waits for any delete
+      // still running, which would kill the token reported (#4).
+      final token = await _tokens.getToken().timeout(_api.timeout);
+      if (_stopped || token == _registered) return;
+      if (token == null) {
+        throw const ApiException(
+          0,
+          null,
+          "FCM didn't give this device a token",
+        );
+      }
       await _register(token);
     } catch (e) {
       _fail(e);
@@ -174,6 +278,10 @@ class TokenRegistrar {
   });
 
   Future<void> _stop() async {
+    // Again, after whatever was queued ahead of the stop: it can't clear the
+    // marker once stopped, but a clear it began before may land after the
+    // first mark.
+    await _quietly(_pending.mark());
     final token = _registered;
     _registered = null;
     if (token != null) {
@@ -187,8 +295,11 @@ class TokenRegistrar {
     try {
       await _tokens.deleteToken().timeout(_api.timeout);
     } catch (_) {
-      // Offline: the token outlives sign-out until FCM rotates it.
+      // Offline, most likely: the backend may still send this user's alerts
+      // to the token, so the marker stays and the delete is retried.
+      return;
     }
+    await _quietly(_pending.clear());
   }
 
   /// Registers token in place of the one registered before, if any. The
@@ -204,9 +315,18 @@ class TokenRegistrar {
         // FCM has already invalidated it; this is housekeeping.
       }
     }
+    // The backend now sends the token only this user's alerts, so a delete
+    // owed by an earlier sign-out is no longer needed; unless this user's
+    // own stop has begun.
+    if (!_stopped) await _quietly(_pending.clear());
     if (_stopped) return;
     _status.value = Registered(notificationsAllowed: _notificationsAllowed);
   }
+
+  /// The marker is a safeguard; failing to write it mustn't fail the work.
+  static Future<void> _quietly(Future<void> write) => write.catchError(
+    (Object e) => debugPrint('token delete marker failed: ${e.runtimeType}'),
+  );
 
   void _fail(Object e) {
     if (_stopped) return;

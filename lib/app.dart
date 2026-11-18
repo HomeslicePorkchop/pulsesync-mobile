@@ -16,6 +16,7 @@ import 'api/id_token.dart';
 import 'live/live_feed.dart';
 import 'live/live_ward.dart';
 import 'config.dart';
+import 'push/token_cleanup.dart';
 import 'push/token_registrar.dart';
 import 'screens/alert_detail_screen.dart';
 import 'screens/home_screen.dart';
@@ -65,6 +66,17 @@ class _AuthGateState extends State<_AuthGate> {
   late final StreamSubscription<String> _taps;
   late final AppLifecycleListener _lifecycle;
   final _alertsChanged = ValueNotifier(0);
+  final _pushTokens = OrderedPushTokens(
+    FirebasePushTokens(FirebaseMessaging.instance),
+  );
+  final _pendingDelete = PrefsPendingDelete();
+
+  /// Retries a token delete an earlier sign-out couldn't do, while no one
+  /// is signed in.
+  late final _cleanup = TokenCleanup(
+    tokens: _pushTokens,
+    pending: _pendingDelete,
+  );
   User? _user;
   TokenRegistrar? _registrar;
   ReceiptReporter? _reporter;
@@ -80,11 +92,21 @@ class _AuthGateState extends State<_AuthGate> {
   void initState() {
     super.initState();
     _user = _auth.currentUser;
-    if (_user case final user?) _startSession(user);
+    if (_user case final user?) {
+      _startSession(user);
+    } else {
+      _cleanup.resume();
+    }
     _pushes = widget.alerts.pushes.listen(_onForegroundPush);
     _taps = widget.alerts.taps.listen(_openAlertId);
     // Receipts saved by the background handler while offline.
-    _lifecycle = AppLifecycleListener(onResume: () => _reporter?.report());
+    // Also a chance the network is back for an owed token delete.
+    _lifecycle = AppLifecycleListener(
+      onResume: () {
+        _reporter?.report();
+        _cleanup.retryNow();
+      },
+    );
     if (widget.alerts.launchAlertId case final id?) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _openAlertId(id));
     }
@@ -107,6 +129,7 @@ class _AuthGateState extends State<_AuthGate> {
         _createFeed = null;
         if (user != null) _startSession(user);
       });
+      if (user == null) _cleanup.resume(after: _lastStop);
     });
   }
 
@@ -117,6 +140,7 @@ class _AuthGateState extends State<_AuthGate> {
     _taps.cancel();
     _lifecycle.dispose();
     _alertsChanged.dispose();
+    _cleanup.dispose();
     _client.close();
     super.dispose();
   }
@@ -140,8 +164,10 @@ class _AuthGateState extends State<_AuthGate> {
             );
     _registrar = TokenRegistrar(
       api: api,
-      tokens: FirebasePushTokens(FirebaseMessaging.instance),
-      after: _lastStop,
+      tokens: _pushTokens,
+      pending: _pendingDelete,
+      // A retried delete must land before this user's token is fetched.
+      after: Future.wait([?_lastStop, _cleanup.pause()]),
     );
     _reporter = ReceiptReporter(
       queue: widget.alerts.store,
@@ -152,6 +178,9 @@ class _AuthGateState extends State<_AuthGate> {
   }
 
   Future<void> _onForegroundPush(ForegroundPush push) => _quietly(() async {
+    // A push while signed out is most likely the last user's, through a
+    // token whose delete is owed; and it shows the network is up.
+    if (_user == null) unawaited(_cleanup.retryNow());
     final alert =
         await AlertReceiver(
           store: widget.alerts.store,
