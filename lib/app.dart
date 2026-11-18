@@ -23,10 +23,25 @@ import 'screens/home_screen.dart';
 import 'screens/sign_in_screen.dart';
 
 class PulseSyncApp extends StatelessWidget {
-  const PulseSyncApp({super.key, required this.config, required this.alerts});
+  const PulseSyncApp({
+    super.key,
+    required this.config,
+    required this.alerts,
+    this.auth,
+    this.pushTokens,
+    this.pendingDelete,
+    this.client,
+  });
 
   final AppConfigResult config;
   final Alerts alerts;
+
+  /// Firebase's, shared preferences and a new client unless given, as
+  /// tests do. The app closes the client when it's done with it.
+  final FirebaseAuth? auth;
+  final PushTokens? pushTokens;
+  final PendingDelete? pendingDelete;
+  final http.Client? client;
 
   @override
   Widget build(BuildContext context) {
@@ -38,7 +53,14 @@ class PulseSyncApp extends StatelessWidget {
         brightness: Brightness.dark,
       ),
       home: switch (config) {
-        AppConfigOk(:final config) => _AuthGate(config: config, alerts: alerts),
+        AppConfigOk(:final config) => _AuthGate(
+          config: config,
+          alerts: alerts,
+          auth: auth,
+          pushTokens: pushTokens,
+          pendingDelete: pendingDelete,
+          client: client,
+        ),
         AppConfigError(:final problem) => _ConfigErrorScreen(problem: problem),
       },
     );
@@ -49,27 +71,38 @@ class PulseSyncApp extends StatelessWidget {
 /// a token registrar and receipt reporter of their own. It also handles
 /// alerts that arrive while the app is open, and notification taps.
 class _AuthGate extends StatefulWidget {
-  const _AuthGate({required this.config, required this.alerts});
+  const _AuthGate({
+    required this.config,
+    required this.alerts,
+    this.auth,
+    this.pushTokens,
+    this.pendingDelete,
+    this.client,
+  });
 
   final AppConfig config;
   final Alerts alerts;
+  final FirebaseAuth? auth;
+  final PushTokens? pushTokens;
+  final PendingDelete? pendingDelete;
+  final http.Client? client;
 
   @override
   State<_AuthGate> createState() => _AuthGateState();
 }
 
 class _AuthGateState extends State<_AuthGate> {
-  final _auth = FirebaseAuth.instance;
-  final _client = http.Client();
+  late final _auth = widget.auth ?? FirebaseAuth.instance;
+  late final _client = widget.client ?? http.Client();
   late final StreamSubscription<User?> _users;
   late final StreamSubscription<ForegroundPush> _pushes;
   late final StreamSubscription<String> _taps;
   late final AppLifecycleListener _lifecycle;
   final _alertsChanged = ValueNotifier(0);
-  final _pushTokens = OrderedPushTokens(
-    FirebasePushTokens(FirebaseMessaging.instance),
+  late final _pushTokens = OrderedPushTokens(
+    widget.pushTokens ?? FirebasePushTokens(FirebaseMessaging.instance),
   );
-  final _pendingDelete = PrefsPendingDelete();
+  late final _pendingDelete = widget.pendingDelete ?? PrefsPendingDelete();
 
   /// Retries a token delete an earlier sign-out couldn't do, while no one
   /// is signed in.
