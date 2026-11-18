@@ -20,7 +20,16 @@ Future<void> onBackgroundAlert(RemoteMessage message) async {
   // isolate, and the process if it wasn't running: Delivery.background.
   final arrived = DateTime.now();
   try {
-    await _handle(message, arrived);
+    await Firebase.initializeApp();
+    await handleBackgroundAlert(
+      message,
+      arrived: arrived,
+      auth: FirebaseAuth.instance,
+      // Never closed: the app's isolate shares the native connection.
+      store: await AlertStore.open(),
+      display: await LocalNotificationsDisplay.init(),
+      config: AppConfig.fromEnvironment(),
+    );
   } catch (e) {
     // Caught here so FlutterFire doesn't print the error itself, which can
     // include alert details. Only the type is logged.
@@ -28,16 +37,23 @@ Future<void> onBackgroundAlert(RemoteMessage message) async {
   }
 }
 
-Future<void> _handle(RemoteMessage message, DateTime arrived) async {
-  await Firebase.initializeApp();
-  final auth = FirebaseAuth.instance;
+/// [onBackgroundAlert]'s work once Firebase is up, with its dependencies
+/// passed in so it can be tested.
+@visibleForTesting
+Future<void> handleBackgroundAlert(
+  RemoteMessage message, {
+  required DateTime arrived,
+  required FirebaseAuth auth,
+  required AlertStore store,
+  required AlertDisplay display,
+  required AppConfigResult config,
+  http.Client Function() newClient = http.Client.new,
+}) async {
   // Read once: the receiver and the reporter act for the same user.
   final user = auth.currentUser;
-  // Never closed: the app's isolate shares the native connection.
-  final store = await AlertStore.open();
   final alert = await AlertReceiver(
     store: store,
-    display: await LocalNotificationsDisplay.init(),
+    display: display,
     // This isolate's currentUser hears of a sign-out in the app only later,
     // so the receiver's sign-out check is best-effort here.
     userId: () => auth.currentUser?.uid == user?.uid ? user?.uid : null,
@@ -45,8 +61,8 @@ Future<void> _handle(RemoteMessage message, DateTime arrived) async {
   if (alert == null || user == null) return;
 
   // Report it now if the network allows; otherwise the app does next time.
-  if (AppConfig.fromEnvironment() case AppConfigOk(:final config)) {
-    final client = http.Client();
+  if (config case AppConfigOk(:final config)) {
+    final client = newClient();
     try {
       await ReceiptReporter(
         queue: store,

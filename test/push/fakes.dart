@@ -46,8 +46,20 @@ class FakePushTokens implements PushTokens {
     return token;
   }
 
+  /// [refreshes], through a controller of its own per listener: cancelling
+  /// a plain subscription returns a root-zone future, which never completes
+  /// in testWidgets' fake time, but onCancel's completes in the caller's.
+  /// The extra controller delays each refresh by one more microtask.
   @override
-  Stream<String> get onTokenRefresh => refreshes.stream;
+  Stream<String> get onTokenRefresh {
+    StreamSubscription<String>? forward;
+    late final StreamController<String> controller;
+    controller = StreamController(
+      onListen: () => forward = refreshes.stream.listen(controller.add),
+      onCancel: () async => unawaited(forward?.cancel()),
+    );
+    return controller.stream;
+  }
 
   @override
   Future<void> deleteToken() async {

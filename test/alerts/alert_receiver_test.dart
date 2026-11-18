@@ -7,22 +7,8 @@ import 'package:pulsesync_mobile/alerts/alert_store.dart';
 import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
+import 'fakes.dart';
 import 'fixtures.dart';
-
-class FakeDisplay implements AlertDisplay {
-  final shown = <Alert>[];
-  bool fail = false;
-  int cancels = 0;
-
-  @override
-  Future<void> show(Alert alert) async {
-    if (fail) throw StateError('notifications unavailable');
-    shown.add(alert);
-  }
-
-  @override
-  Future<void> cancelAll() async => cancels++;
-}
 
 void main() {
   late AlertStore store;
