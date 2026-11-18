@@ -1,9 +1,36 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("com.google.gms.google-services")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+// The release key, from android/key.properties or, in CI, the environment
+// (see the README's "Release builds"). Neither is in git.
+val keyProperties = Properties().apply {
+    val file = rootProject.file("key.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
+
+// Each value's name in key.properties, then in the environment. A blank
+// value counts as unset, so it falls through to the environment.
+val releaseKeyNames = listOf(
+    "storeFile" to "ANDROID_KEYSTORE_PATH",
+    "storePassword" to "ANDROID_KEYSTORE_PASSWORD",
+    "keyAlias" to "ANDROID_KEY_ALIAS",
+    "keyPassword" to "ANDROID_KEY_PASSWORD",
+)
+val releaseKey: Map<String, String?> = releaseKeyNames.associate { (property, env) ->
+    property to (
+        keyProperties.getProperty(property)?.takeIf { it.isNotBlank() }
+            ?: System.getenv(env)?.takeIf { it.isNotBlank() }
+    )
+}
+val missingReleaseKey = releaseKeyNames
+    .filter { (property, _) -> releaseKey[property] == null }
+    .joinToString { (property, env) -> "$property ($env)" }
 
 android {
     namespace = "com.pulsesync.pulsesync_mobile"
@@ -34,11 +61,38 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (missingReleaseKey.isEmpty()) {
+            create("release") {
+                storeFile = file(releaseKey.getValue("storeFile")!!)
+                storePassword = releaseKey.getValue("storePassword")
+                keyAlias = releaseKey.getValue("keyAlias")
+                keyPassword = releaseKey.getValue("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            // Never the debug key: anyone can sign with that.
+            signingConfig = signingConfigs.findByName("release")
+        }
+    }
+}
+
+// At build time, not configuration, so debug builds need no key.
+tasks.named { it == "preReleaseBuild" }.configureEach {
+    // A local, not the script's property: the configuration cache can't
+    // store references to the build script.
+    val missing = missingReleaseKey
+    doFirst {
+        if (missing.isNotEmpty()) {
+            throw GradleException(
+                "No release key: $missing not set. Set " +
+                    (if (", " in missing) "them" else "it") + " in " +
+                    "android/key.properties or the environment (see the " +
+                    "README's \"Release builds\").",
+            )
         }
     }
 }

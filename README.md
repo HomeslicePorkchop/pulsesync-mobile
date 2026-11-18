@@ -19,6 +19,64 @@ flutter run --dart-define=API_BASE_URL=https://api.example.com
 
 A user can only register for alerts if they're in the backend's `staff` table; otherwise the app says the account isn't on the staff list.
 
+## Release builds
+
+Release builds are signed with the PulseSync release key, never the debug key, and fail without one. Debug and profile builds need no key: Flutter signs profile builds with the debug key, so never distribute one. The keystore and its passwords stay out of git (`key.properties`, `*.jks` and `*.keystore` are ignored).
+
+Locally, put them in `android/key.properties`:
+
+```properties
+storeFile=/absolute/path/to/pulsesync-release.jks
+storePassword=...
+keyAlias=upload
+keyPassword=...
+```
+
+A relative `storeFile` is resolved from `android/app`. In CI, set `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD` from secrets instead. A value set in `key.properties` wins over its variable; a blank one falls through to it.
+
+To make a key (once; keep the keystore and passwords somewhere safe, outside the repo, since an app can only be updated with the key it was signed with):
+
+```sh
+mkdir -p ~/keys
+keytool -genkeypair -v -keystore ~/keys/pulsesync-release.jks -alias upload \
+  -keyalg RSA -keysize 2048 -validity 10000
+```
+
+`cd android && ./gradlew :app:signingReport` prints the SHA-1 of the debug and release keys, which the API key restriction below needs.
+
+The whole app is `FLAG_SECURE` (`MainActivity.kt`): its screens show patient data, so Android blocks screenshots and screen recordings and blanks the recent-apps preview.
+
+## Before distribution
+
+These are settings on the `pulsesync-48c25` Firebase project, not in this repo. Apply them before the app goes to anyone outside development:
+
+- **Restrict the Android API key.** The key in `google-services.json` is public: anyone can read it out of the APK. It needs both kinds of restriction:
+  - *API restrictions* limit it to the APIs the app calls. These are what keep it off other Google APIs.
+  - *Application restrictions* limit it to `com.pulsesync.pulsesync_mobile` with the release SHA-1 and each developer's debug SHA-1. They only check headers the caller sends, which anyone can copy from the APK, so they stop casual reuse, not a determined attacker.
+
+  In Google Cloud console that's APIs & Services → Credentials → "Android key (auto created by Firebase)". With gcloud, find the key and see what it has (`restrictions.apiTargets`; Firebase often restricts its keys already):
+
+  ```sh
+  gcloud services api-keys list --project=pulsesync-48c25
+  gcloud services api-keys describe KEY_ID --project=pulsesync-48c25
+  ```
+
+  Then set both. Check the API list against Firebase's [API keys guide](https://firebase.google.com/docs/projects/api-keys) first; these are the ones Firebase Auth and FCM use:
+
+  ```sh
+  gcloud services api-keys update KEY_ID --project=pulsesync-48c25 \
+    --api-target=service=identitytoolkit.googleapis.com \
+    --api-target=service=securetoken.googleapis.com \
+    --api-target=service=firebaseinstallations.googleapis.com \
+    --api-target=service=fcmregistrations.googleapis.com \
+    --allowed-application=sha1_fingerprint=RELEASE_SHA1,package_name=com.pulsesync.pulsesync_mobile \
+    --allowed-application=sha1_fingerprint=DEBUG_SHA1,package_name=com.pulsesync.pulsesync_mobile
+  ```
+
+  Without `--append`, each kind of restriction the command names replaces that kind on the key, so name every API and SHA-1 each time. gcloud refuses to leave a key with no API restrictions. It also refuses, by default, a change that the key's traffic over the last 7 days wouldn't pass, such as a debug SHA-1 still in use that isn't listed. A build signed with a key that isn't listed can't sign in.
+- **Turn on email enumeration protection.** Firebase console → Authentication → Settings → User actions. Without it, the Identity Toolkit API tells anyone which emails have accounts, whatever the sign-in screen says. In the same panel, untick **Enable create (sign-up)**: staff accounts are made by an admin and the app never signs anyone up, so leaving it on lets anyone holding the public API key create users. (The backend's `staff` check still keeps them from data.)
+- **App Check is not used.** Its Android provider, Play Integrity, only attests apps installed from Google Play, and PulseSync is sideloaded, not on Play. Enforcing App Check for Auth would lock out every install. Revisit this if the app moves to Play.
+
 ## Alert pushes
 
 The alert service (pulsesync-backend#10) sends each alert as a **data-only, high-priority** FCM message, so the app's code runs on arrival whether it's open, in the background or closed:
