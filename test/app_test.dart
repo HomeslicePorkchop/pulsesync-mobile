@@ -42,6 +42,10 @@ void main() {
   /// When set, unregistering waits for it, like a slow network.
   Completer<void>? unregistering;
 
+  /// The backend's registrations, token to user. As in pulsesync-backend,
+  /// a token has one owner and an unregister removes only the caller's.
+  late Map<String, String?> owners;
+
   setUpAll(sqfliteFfiInit);
   setUp(() async {
     log = [];
@@ -58,6 +62,7 @@ void main() {
     taps = StreamController.broadcast();
     refusals = 0;
     unregistering = null;
+    owners = {};
   });
   tearDown(() async {
     await pushes.close();
@@ -70,7 +75,8 @@ void main() {
     switch (r.url.path) {
       case '/v1/me/fcm-tokens':
         if (r.method == 'DELETE') await unregistering?.future;
-        log.add('${r.method} ${jsonDecode(r.body)['token']} as $as');
+        final token = jsonDecode(r.body)['token'] as String;
+        log.add('${r.method} $token as $as');
         if (r.method == 'POST' && refusals > 0) {
           refusals--;
           return http.Response(
@@ -78,6 +84,8 @@ void main() {
             403,
           );
         }
+        if (r.method == 'POST') owners[token] = as;
+        if (r.method == 'DELETE' && owners[token] == as) owners.remove(token);
         return http.Response('', 204);
       case '/v1/me/alert-receipts':
         final receipts = jsonDecode(r.body)['receipts'] as List;
@@ -231,6 +239,32 @@ void main() {
       'deleteToken done',
       'POST fcm-1 as nurse-b',
     ]);
+  });
+
+  testWidgets("a timed-out unregister landing after the next user registers "
+      "the same token leaves theirs", (tester) async {
+    await pumpApp(tester);
+    unregistering = Completer();
+    // Every delete fails, so the next user registers the same token.
+    tokens.deleteError = Exception('offline');
+    await tester.tap(signOut);
+    // The unregister times out in Dart (PulseSyncApi.timeout, 15s) but is
+    // still on its way; the failed delete ends the stop, so sign-out goes
+    // ahead.
+    await tester.pump(const Duration(seconds: 21));
+    auth.change(nurseB);
+    await tester.pumpAndSettle();
+    unregistering!.complete();
+    await tester.pumpAndSettle();
+
+    expect(log, [
+      'POST fcm-1 as nurse-a',
+      'signOut',
+      'POST fcm-1 as nurse-b',
+      'DELETE fcm-1 as nurse-a',
+    ]);
+    // It went as nurse-a, whose registration it no longer is.
+    expect(owners, {'fcm-1': 'nurse-b'});
   });
 
   testWidgets('Retry after a failed registration registers again', (
