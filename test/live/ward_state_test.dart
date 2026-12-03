@@ -216,6 +216,112 @@ void main() {
     expect(s.alerts('p1')[0].lastBreachAt, t0);
   });
 
+  group("a vital-sign alert's AlertCleared", () {
+    LiveData vitalCleared(String id) => event({
+      'alertCleared': {
+        'alertId': id,
+        'patientId': 'p1',
+        'metric': 'METRIC_SPO2',
+        'severity': 'SEVERITY_CRITICAL',
+      },
+    });
+
+    test('drops it, though the app still sees the vital out of range', () {
+      final s = WardState();
+      s.apply(frame(t0, spo2: 85), t0);
+      s.apply(alert('a', value: 85, threshold: 90), t0);
+      s.apply(frame(t0 + second, spo2: 85), t0 + second);
+      expect(s.tileState('p1', devices, t0 + second, t0), TileState.critical);
+      s.apply(vitalCleared('a'), t0 + second);
+      expect(s.alerts('p1'), isEmpty);
+      expect(s.tileState('p1', devices, t0 + second, t0), TileState.normal);
+    });
+
+    LiveData detected(String id, int at) => event({
+      'alert': {
+        'alertId': id,
+        'patientId': 'p1',
+        'metric': 'METRIC_SPO2',
+        'severity': 'SEVERITY_CRITICAL',
+        'value': 85,
+        'threshold': 90,
+        'hops': {'detectedAt': iso(at)},
+      },
+    });
+
+    test(
+      "for a late alert the API sends again doesn't close the newer one",
+      () {
+        final s = WardState();
+        // A was produced late: the condition closed, reopened as B, and only
+        // then did A reach the API, which sends A and its clear again.
+        s.apply(vitalCleared('A'), t0 + 60 * second);
+        s.apply(detected('B', t0 + 70 * second), t0 + 70 * second);
+        s.apply(detected('A', t0), t0 + 71 * second);
+        s.apply(vitalCleared('A'), t0 + 71 * second);
+        expect(s.allAlerts().map((a) => a.id), ['B']);
+      },
+    );
+
+    test('a newer alert, or one detected at the same time, replaces it', () {
+      for (final at in [t0 + 5 * 60 * second, t0]) {
+        final s = WardState();
+        s.apply(detected('A', t0), t0);
+        s.apply(detected('B', at), t0 + second);
+        expect(s.allAlerts().map((a) => a.id), ['B']);
+      }
+    });
+
+    test('without a detection time on either side, a later alert replaces', () {
+      final noIncoming = WardState()
+        ..apply(detected('A', t0), t0)
+        ..apply(alert('B', value: 85, threshold: 90), t0 + second);
+      expect(noIncoming.allAlerts().map((a) => a.id), ['B']);
+      final noCurrent = WardState()
+        ..apply(alert('A', value: 85, threshold: 90), t0)
+        ..apply(detected('B', t0 - second), t0 + second);
+      expect(noCurrent.allAlerts().map((a) => a.id), ['B']);
+    });
+
+    test('a late older alert with no clear after it keeps the newer one', () {
+      final s = WardState();
+      s.apply(detected('B', t0 + 70 * second), t0 + 70 * second);
+      s.apply(detected('A', t0), t0 + 71 * second);
+      expect(s.allAlerts().map((a) => a.id), ['B']);
+      s.apply(vitalCleared('B'), t0 + 72 * second);
+      expect(s.allAlerts(), isEmpty);
+    });
+
+    test('that arrives before its alert, then again after it, drops it', () {
+      final s = WardState();
+      s.apply(vitalCleared('A'), t0);
+      s.apply(detected('A', t0 - second), t0 + second);
+      s.apply(vitalCleared('A'), t0 + second);
+      expect(s.allAlerts(), isEmpty);
+    });
+
+    test("for another alert or patient changes nothing", () {
+      final s = WardState();
+      s.apply(alert('a', value: 85, threshold: 90), t0);
+      s.apply(vitalCleared('unknown'), t0);
+      s.apply(
+        event({
+          'alertCleared': {'alertId': 'a', 'patientId': 'p2'},
+        }),
+        t0,
+      );
+      expect(s.allAlerts().map((a) => a.id), ['a']);
+    });
+
+    test('for an alert a renotify replaced leaves the current one', () {
+      final s = WardState();
+      s.apply(alert('first', value: 85, threshold: 90), t0);
+      s.apply(alert('second', value: 84, threshold: 90), t0 + 5 * 60 * second);
+      s.apply(vitalCleared('first'), t0 + 5 * 60 * second);
+      expect(s.allAlerts().map((a) => a.id), ['second']);
+    });
+  });
+
   test('replaces an alert when the condition renotifies', () {
     final s = WardState();
     s.apply(alert('first', value: 85, threshold: 90), t0);
