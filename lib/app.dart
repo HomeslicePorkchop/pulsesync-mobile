@@ -16,10 +16,12 @@ import 'api/id_token.dart';
 import 'live/live_feed.dart';
 import 'live/live_ward.dart';
 import 'config.dart';
+import 'device_lock.dart';
 import 'push/token_cleanup.dart';
 import 'push/token_registrar.dart';
 import 'screens/alert_detail_screen.dart';
 import 'screens/home_screen.dart';
+import 'screens/screen_lock_screen.dart';
 import 'screens/sign_in_screen.dart';
 
 class PulseSyncApp extends StatelessWidget {
@@ -31,6 +33,7 @@ class PulseSyncApp extends StatelessWidget {
     this.pushTokens,
     this.pendingDelete,
     this.client,
+    this.deviceLock,
   });
 
   final AppConfigResult config;
@@ -42,6 +45,7 @@ class PulseSyncApp extends StatelessWidget {
   final PushTokens? pushTokens;
   final PendingDelete? pendingDelete;
   final http.Client? client;
+  final DeviceLock? deviceLock;
 
   @override
   Widget build(BuildContext context) {
@@ -60,6 +64,7 @@ class PulseSyncApp extends StatelessWidget {
           pushTokens: pushTokens,
           pendingDelete: pendingDelete,
           client: client,
+          deviceLock: deviceLock,
         ),
         AppConfigError(:final problem) => _ConfigErrorScreen(problem: problem),
       },
@@ -69,7 +74,9 @@ class PulseSyncApp extends StatelessWidget {
 
 /// Shows the sign-in screen or, for the signed-in user, the home screen with
 /// a token registrar and receipt reporter of their own. It also handles
-/// alerts that arrive while the app is open, and notification taps.
+/// alerts that arrive while the app is open, and notification taps. On a
+/// phone without a secure screen lock it shows only the screen asking for
+/// one (#10).
 class _AuthGate extends StatefulWidget {
   const _AuthGate({
     required this.config,
@@ -78,6 +85,7 @@ class _AuthGate extends StatefulWidget {
     this.pushTokens,
     this.pendingDelete,
     this.client,
+    this.deviceLock,
   });
 
   final AppConfig config;
@@ -86,6 +94,7 @@ class _AuthGate extends StatefulWidget {
   final PushTokens? pushTokens;
   final PendingDelete? pendingDelete;
   final http.Client? client;
+  final DeviceLock? deviceLock;
 
   @override
   State<_AuthGate> createState() => _AuthGateState();
@@ -103,6 +112,14 @@ class _AuthGateState extends State<_AuthGate> {
     widget.pushTokens ?? FirebasePushTokens(FirebaseMessaging.instance),
   );
   late final _pendingDelete = widget.pendingDelete ?? PrefsPendingDelete();
+  late final _deviceLock = widget.deviceLock ?? const PlatformDeviceLock();
+
+  /// Whether the phone has a secure screen lock; null until checked.
+  bool? _secure;
+
+  /// The last alert a notification asked to open while the app couldn't
+  /// show it: before the lock was checked, as at launch, or without one.
+  String? _alertToOpen;
 
   /// Retries a token delete an earlier sign-out couldn't do, while no one
   /// is signed in.
@@ -138,8 +155,11 @@ class _AuthGateState extends State<_AuthGate> {
       onResume: () {
         _reporter?.report();
         _cleanup.retryNow();
+        // The lock may have been set, or removed, while the app was away.
+        _checkLock();
       },
     );
+    _checkLock();
     if (widget.alerts.launchAlertId case final id?) {
       WidgetsBinding.instance.addPostFrameCallback((_) => _openAlertId(id));
     }
@@ -229,12 +249,42 @@ class _AuthGateState extends State<_AuthGate> {
     await _reporter?.report();
   }());
 
+  Future<void> _checkLock() => _quietly(() async {
+    bool secure;
+    try {
+      secure = await _deviceLock.isSecure();
+    } catch (_) {
+      // Can't tell: treat it as unlocked rather than show patient data.
+      secure = false;
+    }
+    if (!mounted) return;
+    // An open alert would stay on screen above the lock screen.
+    if (!secure) Navigator.of(context).popUntil((route) => route.isFirst);
+    setState(() => _secure = secure);
+    final id = _alertToOpen;
+    if (secure && id != null) {
+      _alertToOpen = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) => _openAlertId(id));
+    }
+  }());
+
   Future<void> _openAlertId(String alertId) => _quietly(() async {
+    if (_secure != true) {
+      _alertToOpen = alertId;
+      return;
+    }
     final uid = _user?.uid;
     if (uid == null) return;
     final alert = await widget.alerts.store.byId(uid, alertId);
     // Not if the user changed while it was looked up.
-    if (alert != null && mounted && _user?.uid == uid) _openAlert(alert);
+    if (alert == null || !mounted || _user?.uid != uid) return;
+    // Nor if the lock went meanwhile: a check on the same resume may have
+    // just put the lock screen up. A tap held since then is the newer one.
+    if (_secure != true) {
+      _alertToOpen ??= alertId;
+      return;
+    }
+    _openAlert(alert);
   }());
 
   /// Runs work whose failure the user can't act on. Only the error's type
@@ -249,6 +299,14 @@ class _AuthGateState extends State<_AuthGate> {
 
   @override
   Widget build(BuildContext context) {
+    if (_secure != true) {
+      // Nothing until the lock is checked.
+      if (_secure == null) return const Scaffold();
+      return ScreenLockScreen(
+        openSettings: () => _quietly(_deviceLock.openSettings()),
+        checkAgain: _checkLock,
+      );
+    }
     final user = _user;
     if (user == null) {
       return SignInScreen(

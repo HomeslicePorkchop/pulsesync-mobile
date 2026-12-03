@@ -52,9 +52,9 @@ void main() {
   test('saves, shows and reports a push for the signed-in user', () async {
     await handle(FakeAuth(FakeUser('nurse-a')));
 
-    expect((await store.recent('nurse-a')).single.alertId, 'alert-1');
-    expect(display.shown.single.alertId, 'alert-1');
-    expect(reported, ['alert-1 Bearer token-nurse-a']);
+    expect((await store.recent('nurse-a')).single.alertId, alert1);
+    expect(display.shown.single.alertId, alert1);
+    expect(reported, ['$alert1 Bearer token-nurse-a']);
     expect(await store.pendingReceipts('nurse-a'), isEmpty);
   });
 

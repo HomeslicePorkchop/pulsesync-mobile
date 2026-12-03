@@ -5,10 +5,15 @@ import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
 final t0 = DateTime.utc(2026, 11, 16, 9, 30);
 
+/// Alert IDs in the backend's form, 32 lower-case hex digits, which the app
+/// requires of a push.
+const alert1 = '0000000000000000000000000000a001';
+const alert2 = '0000000000000000000000000000a002';
+
 /// An alert with its patient and reading, as the app will have it once it
 /// can fetch an alert's details (pulsesync-backend#39); hops up to
 /// dispatched_at.
-Alert sampleAlert({String id = 'alert-1', String patient = 'sim-pat-00001'}) =>
+Alert sampleAlert({String id = alert1, String patient = 'sim-pat-00001'}) =>
     Alert(
       alertId: id,
       patientId: patient,
@@ -31,7 +36,7 @@ Alert sampleAlert({String id = 'alert-1', String patient = 'sim-pat-00001'}) =>
 /// pushes (pulsesync-backend `internal/alerts/fcm.go`, `newMessage`), so a
 /// field added to [sampleAlert] can't creep in. No patient, value or
 /// threshold: those don't go through Google.
-Alert pushedAlert({String id = 'alert-1'}) => Alert(
+Alert pushedAlert({String id = alert1}) => Alert(
   alertId: id,
   severity: Severity.SEVERITY_CRITICAL,
   metric: Metric.METRIC_SPO2,

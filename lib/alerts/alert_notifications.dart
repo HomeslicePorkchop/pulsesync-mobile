@@ -1,6 +1,7 @@
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
+import 'alert_push.dart';
 import 'alert_text.dart';
 
 /// Shows an alert as a notification. Tapping one opens the alert, whose ID
@@ -59,27 +60,37 @@ class LocalNotificationsDisplay implements AlertDisplay {
   Future<void> cancelAll() => _plugin.cancelAll();
 
   @override
-  Future<void> show(Alert alert) => _plugin.show(
-    id: notificationId(alert.alertId),
-    title: alertTitle(alert),
-    body: alertBody(alert),
-    payload: alert.alertId,
-    notificationDetails: NotificationDetails(
-      android: AndroidNotificationDetails(
-        criticalAlertsChannel.id,
-        criticalAlertsChannel.name,
-        channelDescription: criticalAlertsChannel.description,
-        importance: Importance.max,
-        priority: Priority.max,
-        category: AndroidNotificationCategory.alarm,
-        // Private: a secure lock screen shows only that there's an alert.
-        // Pushes carry no patient or reading today (pulsesync-backend#42),
-        // but the text will once the app fetches the details (#39).
-        visibility: NotificationVisibility.private,
-        when: alert.hops.receivedAt.toDateTime().millisecondsSinceEpoch,
+  Future<void> show(Alert alert) {
+    final text = notificationText(alert);
+    return _plugin.show(
+      id: notificationId(alert.alertId),
+      title: text.title,
+      body: text.body,
+      payload: alert.alertId,
+      notificationDetails: NotificationDetails(
+        android: AndroidNotificationDetails(
+          criticalAlertsChannel.id,
+          criticalAlertsChannel.name,
+          channelDescription: criticalAlertsChannel.description,
+          importance: Importance.max,
+          priority: Priority.max,
+          category: AndroidNotificationCategory.alarm,
+          // Private: a secure lock screen shows only that there's an alert.
+          visibility: NotificationVisibility.private,
+          when: alert.hops.receivedAt.toDateTime().millisecondsSinceEpoch,
+        ),
       ),
-    ),
-  );
+    );
+  }
+}
+
+/// An alert's notification text. Never the patient or reading, even once
+/// the app can fetch them (pulsesync-backend#39): notifications reach
+/// banners, notification listeners and history, beyond the lock screen.
+/// Details show only in the app (#10).
+({String title, String body}) notificationText(Alert alert) {
+  final a = pushFields(alert);
+  return (title: alertTitle(a), body: alertBody(a));
 }
 
 /// A stable notification ID for an alert ID (FNV-1a, 31 bits), so a repeat

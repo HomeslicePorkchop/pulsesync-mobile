@@ -2,6 +2,7 @@ import 'package:path/path.dart' as p;
 import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 import 'package:sqflite/sqflite.dart';
 
+import 'alert_push.dart';
 import 'receipt_reporter.dart';
 
 /// How a push reached the app: straight into the running app, or through
@@ -127,7 +128,7 @@ class AlertStore implements ReceiptQueue {
       orderBy: 'received_at DESC',
       limit: limit,
     );
-    return [for (final r in rows) Alert.fromBuffer(r['alert']! as List<int>)];
+    return [for (final r in rows) _decode(r)];
   }
 
   Future<Alert?> byId(String userId, String alertId) async {
@@ -137,10 +138,13 @@ class AlertStore implements ReceiptQueue {
       where: 'user_id = ? AND alert_id = ?',
       whereArgs: [userId, alertId],
     );
-    return rows.isEmpty
-        ? null
-        : Alert.fromBuffer(rows.single['alert']! as List<int>);
+    return rows.isEmpty ? null : _decode(rows.single);
   }
+
+  /// A saved alert, cut to a push's fields: builds before #10 saved whatever
+  /// the push carried, patient and reading included.
+  static Alert _decode(Map<String, Object?> row) =>
+      pushFields(Alert.fromBuffer(row['alert']! as List<int>));
 
   /// userId's receipts not yet reported, oldest first.
   @override

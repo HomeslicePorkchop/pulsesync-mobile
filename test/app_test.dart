@@ -12,12 +12,15 @@ import 'package:pulsesync_mobile/alerts/alerts.dart';
 import 'package:pulsesync_mobile/app.dart';
 import 'package:pulsesync_mobile/config.dart';
 import 'package:pulsesync_mobile/screens/alert_detail_screen.dart';
+import 'package:pulsesync_mobile/screens/home_screen.dart';
+import 'package:pulsesync_mobile/screens/screen_lock_screen.dart';
 import 'package:pulsesync_mobile/screens/sign_in_screen.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 
 import 'alerts/fakes.dart';
 import 'alerts/fixtures.dart';
 import 'fake_auth.dart';
+import 'fake_device_lock.dart';
 import 'push/fakes.dart';
 
 void main() {
@@ -28,6 +31,7 @@ void main() {
   late FakePushTokens tokens;
   late FakePendingDelete pending;
   late FakeDisplay display;
+  late FakeDeviceLock lock;
   late AlertStore store;
   late StreamController<ForegroundPush> pushes;
   late StreamController<String> taps;
@@ -53,6 +57,7 @@ void main() {
     tokens = FakePushTokens()..log = log;
     pending = FakePendingDelete();
     display = FakeDisplay();
+    lock = FakeDeviceLock();
     // In this isolate, so its calls finish within the test's fake time.
     store = await AlertStore.open(
       factory: databaseFactoryFfiNoIsolate,
@@ -114,6 +119,7 @@ void main() {
         pushTokens: tokens,
         pendingDelete: pending,
         client: backend(),
+        deviceLock: lock,
       ),
     );
     await tester.pumpAndSettle();
@@ -287,6 +293,123 @@ void main() {
     expect(find.text('Registered for alerts'), findsOneWidget);
   });
 
+  group('screen lock', () {
+    /// The app leaves the front and comes back, as after a trip to the
+    /// phone's settings. Not as far as paused: the patients tab would then
+    /// reconnect its live feed, over a real socket.
+    Future<void> away(WidgetTester tester) async {
+      for (final state in [
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]) {
+        tester.binding.handleAppLifecycleStateChanged(state);
+      }
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('without one, only the screen asking for one shows', (
+      tester,
+    ) async {
+      lock.secure = false;
+      auth.currentUser = null;
+      await pumpApp(tester);
+
+      expect(find.byType(ScreenLockScreen), findsOneWidget);
+      expect(find.byType(SignInScreen), findsNothing);
+      await tester.tap(find.text('Open security settings'));
+      expect(lock.settingsOpened, 1);
+
+      lock.secure = true;
+      await away(tester);
+      expect(find.byType(SignInScreen), findsOneWidget);
+    });
+
+    testWidgets("one that can't be checked counts as none", (tester) async {
+      lock.error = Exception('no channel');
+      await pumpApp(tester);
+
+      expect(find.byType(ScreenLockScreen), findsOneWidget);
+      expect(find.byType(HomeScreen), findsNothing);
+
+      lock.error = null;
+      await tester.tap(find.text('Check again'));
+      await tester.pumpAndSettle();
+      expect(find.byType(HomeScreen), findsOneWidget);
+    });
+
+    testWidgets('removed while away hides the app, open alert and all', (
+      tester,
+    ) async {
+      await store.add('nurse-a', pushedAlert(), Delivery.background);
+      await pumpApp(tester);
+      taps.add(alert1);
+      await tester.pumpAndSettle();
+      expect(find.byType(AlertDetailScreen), findsOneWidget);
+
+      lock.secure = false;
+      await away(tester);
+      expect(find.byType(ScreenLockScreen), findsOneWidget);
+      expect(find.byType(AlertDetailScreen), findsNothing);
+      expect(find.byType(HomeScreen), findsNothing);
+    });
+
+    /// The alert screens on the navigator, offstage ones too.
+    Iterable<String> openAlerts(WidgetTester tester) => tester
+        .widgetList<AlertDetailScreen>(
+          find.byType(AlertDetailScreen, skipOffstage: false),
+        )
+        .map((s) => s.alert.alertId);
+
+    testWidgets('the alert that launched the app opens once one is set', (
+      tester,
+    ) async {
+      lock.secure = false;
+      await store.add('nurse-a', pushedAlert(), Delivery.background);
+      await pumpApp(tester, launchAlertId: alert1);
+      expect(openAlerts(tester), isEmpty);
+
+      lock.secure = true;
+      await away(tester);
+      expect(openAlerts(tester), [alert1]);
+    });
+
+    testWidgets('of notifications tapped without one, the last opens once one '
+        'is set', (tester) async {
+      lock.secure = false;
+      await store.add('nurse-a', pushedAlert(), Delivery.background);
+      await store.add('nurse-a', pushedAlert(id: alert2), Delivery.background);
+      await pumpApp(tester, launchAlertId: alert1);
+      taps.add(alert2);
+      await tester.pumpAndSettle();
+      expect(openAlerts(tester), isEmpty);
+
+      lock.secure = true;
+      await away(tester);
+      expect(openAlerts(tester), [alert2]);
+    });
+
+    testWidgets('a notification tapped as the lock is found gone stays shut', (
+      tester,
+    ) async {
+      await store.add('nurse-a', pushedAlert(), Delivery.background);
+      await pumpApp(tester);
+      lock
+        ..secure = false
+        ..checking = Completer();
+      await away(tester);
+      // The tap gets past the gate while the check is out, and the check
+      // comes back while the alert is looked up. That order rests on the
+      // store's lookup taking more async steps than the check; this test
+      // failing without the re-check after the lookup is what shows it.
+      taps.add(alert1);
+      lock.checking!.complete();
+      await tester.pumpAndSettle();
+
+      expect(find.byType(ScreenLockScreen), findsOneWidget);
+      expect(openAlerts(tester), isEmpty);
+    });
+  });
+
   group('alerts', () {
     testWidgets('a push while open is listed and its receipt reported', (
       tester,
@@ -296,15 +419,15 @@ void main() {
       await tester.pumpAndSettle();
       await openAlertsTab(tester);
 
-      expect(display.shown.single.alertId, 'alert-1');
+      expect(display.shown.single.alertId, alert1);
       expect(find.text(alertTitle(pushedAlert())), findsOneWidget);
-      expect(log.last, 'receipts [alert-1] as nurse-a');
+      expect(log.last, 'receipts [$alert1] as nurse-a');
     });
 
     testWidgets('tapping a notification opens its alert', (tester) async {
       await store.add('nurse-a', pushedAlert(), Delivery.background);
       await pumpApp(tester);
-      taps.add('alert-1');
+      taps.add(alert1);
       await tester.pumpAndSettle();
 
       expect(find.byType(AlertDetailScreen), findsOneWidget);
@@ -314,7 +437,7 @@ void main() {
       tester,
     ) async {
       await store.add('nurse-a', pushedAlert(), Delivery.background);
-      await pumpApp(tester, launchAlertId: 'alert-1');
+      await pumpApp(tester, launchAlertId: alert1);
 
       expect(find.byType(AlertDetailScreen), findsOneWidget);
     });
@@ -322,8 +445,8 @@ void main() {
     testWidgets('notifications open nothing while signed out', (tester) async {
       auth.currentUser = null;
       await store.add('nurse-a', pushedAlert(), Delivery.background);
-      await pumpApp(tester, launchAlertId: 'alert-1');
-      taps.add('alert-1');
+      await pumpApp(tester, launchAlertId: alert1);
+      taps.add(alert1);
       await tester.pumpAndSettle();
 
       expect(find.byType(AlertDetailScreen), findsNothing);
@@ -334,7 +457,7 @@ void main() {
         "notifications, and reports as the new user", (tester) async {
       await store.add('nurse-a', pushedAlert(), Delivery.background);
       await pumpApp(tester);
-      taps.add('alert-1');
+      taps.add(alert1);
       await tester.pumpAndSettle();
       expect(find.byType(AlertDetailScreen), findsOneWidget);
 
@@ -344,13 +467,13 @@ void main() {
       expect(display.cancels, 1);
 
       pushes.add((
-        data: pushFor(pushedAlert(id: 'alert-2'), to: 'nurse-b'),
+        data: pushFor(pushedAlert(id: alert2), to: 'nurse-b'),
         receivedAt: t0,
       ));
       await tester.pumpAndSettle();
       expect(log.where((l) => l.startsWith('receipts')), [
-        'receipts [alert-1] as nurse-a',
-        'receipts [alert-2] as nurse-b',
+        'receipts [$alert1] as nurse-a',
+        'receipts [$alert2] as nurse-b',
       ]);
     });
   });

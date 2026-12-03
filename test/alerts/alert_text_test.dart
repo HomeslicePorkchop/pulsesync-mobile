@@ -8,7 +8,7 @@ import 'fixtures.dart';
 /// A disconnect alert as the heartbeat detector raises it
 /// (pulsesync-backend#13): seconds silent, past a 5 s timeout.
 Alert disconnectAlert() => Alert(
-  alertId: 'disc-1',
+  alertId: alert1,
   patientId: 'sim-pat-00001',
   metric: Metric.METRIC_DEVICE_CONNECTION,
   value: 6.4,
@@ -29,7 +29,7 @@ void main() {
 
     test('pushed without its reading still says a device stopped sending', () {
       final pushed = Alert(
-        alertId: 'disc-1',
+        alertId: alert1,
         severity: Severity.SEVERITY_WARNING,
         metric: Metric.METRIC_DEVICE_CONNECTION,
       );

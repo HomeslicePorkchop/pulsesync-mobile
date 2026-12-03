@@ -46,7 +46,7 @@ void main() {
     // The backend's hops survive alongside the phone's.
     expect(alert.hops.dispatchedAt, sampleAlert().hops.dispatchedAt);
     expect(display.shown, [alert]);
-    expect(await store.byId('nurse-a', 'alert-1'), alert);
+    expect(await store.byId('nurse-a', alert1), alert);
     expect(
       (await store.pendingReceipts('nurse-a')).single.delivery,
       Delivery.background,
@@ -137,8 +137,8 @@ void main() {
   });
 
   test('notification IDs are stable and non-negative', () {
-    expect(notificationId('alert-1'), notificationId('alert-1'));
-    expect(notificationId('alert-1'), isNot(notificationId('alert-2')));
+    expect(notificationId(alert1), notificationId(alert1));
+    expect(notificationId(alert1), isNot(notificationId(alert2)));
     expect(notificationId('x' * 500), greaterThanOrEqualTo(0));
   });
 }

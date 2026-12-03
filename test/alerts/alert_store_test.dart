@@ -55,9 +55,31 @@ void main() {
       'c',
       'a',
     ]);
-    expect((await store.byId('nurse-a', 'c'))!.patientId, 'sim-pat-00001');
+    expect((await store.byId('nurse-a', 'c'))!.alertId, 'c');
     expect(await store.byId('nurse-a', 'nope'), isNull);
   });
+
+  test(
+    'an alert an older build saved whole comes back cut to a push',
+    () async {
+      // add saves sampleAlert, patient and reading included, as builds before
+      // #10 could.
+      await add('a', 1);
+
+      for (final a in [
+        (await store.recent('nurse-a')).single,
+        (await store.byId('nurse-a', 'a'))!,
+      ]) {
+        expect(a.patientId, isEmpty);
+        expect(a.hasValue(), isFalse);
+        expect(a.hasThreshold(), isFalse);
+        expect(
+          a.hops.receivedAt.toDateTime(),
+          t0.add(const Duration(seconds: 1)),
+        );
+      }
+    },
+  );
 
   test("keeps each user's alerts and receipts to themselves", () async {
     await add('a', 1, user: 'nurse-a');
