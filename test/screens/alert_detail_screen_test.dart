@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:protobuf/well_known_types/google/protobuf/timestamp.pb.dart';
 import 'package:pulsesync_mobile/alerts/alert_text.dart';
 import 'package:pulsesync_mobile/screens/alert_detail_screen.dart';
+import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
 import '../alerts/fixtures.dart';
 
@@ -28,6 +29,57 @@ void main() {
     expect(find.text('Dispatched'), findsOneWidget);
     expect(find.text('Ingested'), findsNothing);
     expect(find.text('Consumed'), findsNothing);
+  });
+
+  testWidgets('names a disconnect alert and its last frame\'s times', (
+    tester,
+  ) async {
+    final alert = Alert(
+      alertId: 'disc-1',
+      patientId: 'sim-pat-00001',
+      metric: Metric.METRIC_DEVICE_CONNECTION,
+      value: 6,
+      threshold: 5,
+      severity: Severity.SEVERITY_WARNING,
+      hops: HopTimestamps(
+        sentAt: Timestamp.fromDateTime(t0),
+        ingestedAt: Timestamp.fromDateTime(t0),
+      ),
+    );
+    await tester.pumpWidget(MaterialApp(home: AlertDetailScreen(alert: alert)));
+
+    expect(find.text('Device disconnected'), findsOneWidget);
+    expect(
+      find.text('Silent for 6 s, past the timeout of 5 s'),
+      findsOneWidget,
+    );
+    expect(find.text('Last sent'), findsOneWidget);
+    expect(find.text('Last received'), findsOneWidget);
+    expect(find.text('Measured'), findsNothing);
+    expect(find.textContaining('Vital sign'), findsNothing);
+  });
+
+  testWidgets('a pushed disconnect alert says a device stopped sending', (
+    tester,
+  ) async {
+    final alert = Alert(
+      alertId: 'disc-1',
+      metric: Metric.METRIC_DEVICE_CONNECTION,
+      severity: Severity.SEVERITY_WARNING,
+      hops: HopTimestamps(ingestedAt: Timestamp.fromDateTime(t0)),
+    );
+    await tester.pumpWidget(MaterialApp(home: AlertDetailScreen(alert: alert)));
+
+    expect(find.text('Device disconnected'), findsOneWidget);
+    expect(
+      find.text(
+        "A patient's device stopped sending. The patient's ID isn't sent "
+        'to phones; check the dashboard for them.',
+      ),
+      findsOneWidget,
+    );
+    expect(find.text('Patient'), findsNothing);
+    expect(find.text('Last received'), findsOneWidget);
   });
 
   test('alert text reads naturally for each metric', () {

@@ -11,12 +11,12 @@ import 'live_feed.dart';
 
 /// How long after an alert's vital was last out of range the alert stays
 /// active. Mirrors the stream workers' WORKERS_ALERT_CLEAR_AFTER (default
-/// 60 s); the feed has no "cleared" event (pulsesync-backend#36), so the app
-/// works it out itself.
+/// 60 s); the app works it out itself, using the feed's AlertCleared only
+/// for disconnect alerts so far.
 const alertClearAfterMs = 60000;
 
-/// A patient with no frame for this long counts as disconnected, until the
-/// heartbeat detector (pulsesync-backend#13) sends device status itself.
+/// A patient with no frame for this long counts as disconnected, even
+/// without a status from the heartbeat detector (pulsesync-backend#13).
 const staleAfterMs = 10000;
 
 /// Frames kept per patient: at least the longest default rule window (30 s)
@@ -92,6 +92,66 @@ class ActiveAlert {
   ({double? min, double? max})? bounds;
 }
 
+/// A patient's device has stopped sending: the heartbeat detector's alert
+/// (METRIC_DEVICE_CONNECTION), kept apart from the vital-sign conditions so
+/// their clear clocks don't apply to it. It ends with its AlertCleared.
+class DisconnectAlert {
+  DisconnectAlert({
+    required this.id,
+    required this.severity,
+    required this.silentSeconds,
+    required this.silentSince,
+    required this.timeoutMs,
+    required this.receivedAt,
+  });
+
+  final String id;
+
+  /// 'warning' or 'critical' (the detector sends 'warning').
+  final String severity;
+
+  /// How long the device had been silent when the alert was raised.
+  final double silentSeconds;
+
+  /// When the silent device's last frame was ingested (ingest's clock), or
+  /// null if the alert doesn't say.
+  final int? silentSince;
+
+  /// The heartbeat timeout the detector flagged the device after.
+  final int timeoutMs;
+
+  /// When this app received it.
+  final int receivedAt;
+
+  /// Seconds the device has been silent by now, counting on from the alert,
+  /// rounded as the notification rounds them.
+  int silentFor(int now) =>
+      (silentSeconds + max(0, now - receivedAt) / 1000).round();
+}
+
+class _Device {
+  _Device(this.state, this.lastSeenAt);
+
+  /// The state of the status kept, made ONLINE by a newer frame.
+  DeviceState state;
+
+  /// The kept status's last_seen_at (ingest's clock).
+  int lastSeenAt;
+
+  /// Whether a frame has made the device ONLINE since the kept status, so a
+  /// repeat of that status doesn't win the tie and flag it again. If that
+  /// frame was the device's late last one (ingest's clock ahead, see
+  /// [WardState._applyFrame]), a repeat can't correct it either; the card
+  /// still falls back to staleAfterMs.
+  bool backByFrame = false;
+
+  /// When the device's newest frame was ingested (ingest's clock).
+  int? lastFrameAt;
+
+  /// When this app received the device's newest frame, by its own clock.
+  int? frameReceivedAt;
+}
+
 class _Frame {
   _Frame(this.vitals, this.ingestedAt);
   final Vitals vitals;
@@ -107,6 +167,10 @@ class _PatientLive {
   /// When this app last received a frame, by its own clock.
   int? lastFrameAt;
   final alerts = <String, ActiveAlert>{};
+
+  /// One per patient, as the detector keys it: a renotification, or another
+  /// of the patient's devices going silent, replaces it.
+  DisconnectAlert? disconnect;
 }
 
 const _metricKeys = {
@@ -127,7 +191,7 @@ int _ms(Timestamp t) => t.toDateTime().millisecondsSinceEpoch;
 /// passed in (ms since the epoch), so it's deterministic to test.
 class WardState {
   final _patients = <String, _PatientLive>{};
-  final _deviceStates = <String, DeviceState>{};
+  final _devices = <String, _Device>{};
 
   /// Since when frames have arrived without a gap (the feed's last
   /// reconnect), by this app's clock.
@@ -140,7 +204,35 @@ class WardState {
       case AlertEvent(:final alert):
         _applyAlert(alert, now);
       case DeviceStatusEvent(:final status):
-        _deviceStates[status.deviceId] = status.state;
+        _applyStatus(status);
+      case AlertClearedEvent(:final cleared):
+        // Only disconnect alerts: vital-sign alerts still clear by this
+        // app's own clock (alertClearAfterMs).
+        final p = _patients[cleared.patientId];
+        if (p != null && p.disconnect?.id == cleared.alertId) {
+          p.disconnect = null;
+        }
+    }
+  }
+
+  /// Keeps the device's status with the latest last_seen_at, and on a tie
+  /// the DISCONNECTED one: statuses can arrive out of order or more than
+  /// once (device_status.proto).
+  void _applyStatus(DeviceStatus status) {
+    final lastSeenAt = status.hasLastSeenAt() ? _ms(status.lastSeenAt) : 0;
+    final known = _devices[status.deviceId];
+    if (known == null) {
+      _devices[status.deviceId] = _Device(status.state, lastSeenAt);
+      return;
+    }
+    if (lastSeenAt > known.lastSeenAt ||
+        (lastSeenAt == known.lastSeenAt &&
+            status.state == DeviceState.DEVICE_STATE_DISCONNECTED &&
+            !known.backByFrame)) {
+      known
+        ..state = status.state
+        ..lastSeenAt = lastSeenAt
+        ..backByFrame = false;
     }
   }
 
@@ -159,10 +251,30 @@ class WardState {
     p.latest = vitals;
     p.lastFrameAt = now;
     // A frame from a device means it's connected, whatever an earlier
-    // status said (one saying it's back may have been missed in a gap).
-    if (_deviceStates[frame.deviceId] ==
-        DeviceState.DEVICE_STATE_DISCONNECTED) {
-      _deviceStates.remove(frame.deviceId);
+    // status said (one saying it's back may have been missed in a gap),
+    // unless it's from before that status's last_seen_at: the device's last
+    // frame can reach the feed after the status flagging its silence. That
+    // last_seen_at is capped at the worker's clock, so if ingest's clock runs
+    // ahead, a late last frame can still pass; the card then falls back to
+    // marking the patient disconnected after staleAfterMs without frames.
+    final device = _devices[frame.deviceId];
+    if (device != null &&
+        device.state == DeviceState.DEVICE_STATE_DISCONNECTED &&
+        (!frame.hasIngestedAt() || ingestedAt > device.lastSeenAt)) {
+      device
+        ..state = DeviceState.DEVICE_STATE_ONLINE
+        ..backByFrame = true;
+    }
+    if (frame.hasIngestedAt()) {
+      final d = _devices.putIfAbsent(
+        frame.deviceId,
+        () => _Device(DeviceState.DEVICE_STATE_ONLINE, 0),
+      );
+      if (ingestedAt >= (d.lastFrameAt ?? ingestedAt)) {
+        d
+          ..lastFrameAt = ingestedAt
+          ..frameReceivedAt = now;
+      }
     }
     p.frames.add(_Frame(vitals, ingestedAt));
     final keep = p.alerts.values.fold(_minKeepMs, (k, a) => max(k, a.windowMs));
@@ -199,9 +311,28 @@ class WardState {
   }
 
   void _applyAlert(Alert alert, int now) {
-    final metric = _metricKeys[alert.metric];
     final severity = _severities[alert.severity];
-    if (metric == null || severity == null) return;
+    if (severity == null) return;
+    if (alert.metric == Metric.METRIC_DEVICE_CONNECTION) {
+      _patient(alert.patientId).disconnect = DisconnectAlert(
+        id: alert.alertId,
+        severity: severity,
+        // A value from a bad event mustn't break the card's arithmetic.
+        silentSeconds: alert.value.isFinite
+            ? alert.value.clamp(0, 1e9).toDouble()
+            : 0,
+        silentSince: alert.hops.hasIngestedAt()
+            ? _ms(alert.hops.ingestedAt)
+            : null,
+        timeoutMs: alert.threshold.isFinite && alert.threshold > 0
+            ? (min(alert.threshold, staleAfterMs / 1000) * 1000).round()
+            : staleAfterMs,
+        receivedAt: now,
+      );
+      return;
+    }
+    final metric = _metricKeys[alert.metric];
+    if (metric == null) return;
     // Capped, so a nonsensical window can't make the frame buffer grow
     // without bound; the workers' rules are far shorter.
     final windowMs = alert.hasWindow()
@@ -264,7 +395,8 @@ class WardState {
   /// Whether any event has arrived for the patient, so the feed covers them.
   bool seen(String patientId) {
     final p = _patients[patientId];
-    return p != null && (p.lastFrameAt != null || p.alerts.isNotEmpty);
+    return p != null &&
+        (p.lastFrameAt != null || p.alerts.isNotEmpty || p.disconnect != null);
   }
 
   /// Drops alerts whose vital has been back in range for
@@ -285,6 +417,44 @@ class WardState {
     ...?_patients[patientId]?.alerts.values,
   ];
 
+  /// The patient's disconnect alert, unless none of their devices is
+  /// disconnected and each that has sent a frame has sent one since the
+  /// silence it's about began, received within the heartbeat timeout:
+  /// they're back, though its AlertCleared hasn't arrived (it may have been
+  /// missed in a gap). The timeout check catches a device that has stopped
+  /// again, and a silence that began later than the alert says: ingest's
+  /// clock running ahead of the workers', or the newest alert being about
+  /// another of the patient's devices.
+  ///
+  /// A device this app has never seen send doesn't hold it up, so if that's
+  /// the silent one (the alert doesn't say which device it is), a sibling's
+  /// frames can hide it. That's likely after a cold start or a long
+  /// reconnect, when this app missed the device's last frames.
+  DisconnectAlert? disconnectAlert(
+    String patientId,
+    List<String> deviceIds,
+    int now,
+  ) {
+    final d = _patients[patientId]?.disconnect;
+    final since = d?.silentSince;
+    if (d == null || since == null) return d;
+    final devices = [for (final id in deviceIds) ?_devices[id]];
+    final sent = [
+      for (final x in devices)
+        if (x.lastFrameAt != null) x,
+    ];
+    final back =
+        devices.every(
+          (x) => x.state != DeviceState.DEVICE_STATE_DISCONNECTED,
+        ) &&
+        sent.isNotEmpty &&
+        sent.every(
+          (x) =>
+              x.lastFrameAt! > since && now - x.frameReceivedAt! < d.timeoutMs,
+        );
+    return back ? null : d;
+  }
+
   /// A patient's card state. liveSince is when the feed (re)connected, or
   /// null while it's down: frames stop then because of our connection, not
   /// the patient's devices, so nobody is marked disconnected for it, and
@@ -297,13 +467,16 @@ class WardState {
     int? liveSince, {
     bool wasLive = false,
   }) {
-    final alerts = this.alerts(patientId);
-    if (alerts.any((a) => a.severity == 'critical')) return TileState.critical;
-    if (alerts.any((a) => a.severity == 'warning')) return TileState.warning;
+    final severities = {
+      for (final a in alerts(patientId)) a.severity,
+      ?disconnectAlert(patientId, deviceIds, now)?.severity,
+    };
+    if (severities.contains('critical')) return TileState.critical;
+    if (severities.contains('warning')) return TileState.warning;
     if (liveSince == null && wasLive) return TileState.stale;
     if (deviceIds.isEmpty) return TileState.noDevice;
     if (deviceIds.any(
-      (id) => _deviceStates[id] == DeviceState.DEVICE_STATE_DISCONNECTED,
+      (id) => _devices[id]?.state == DeviceState.DEVICE_STATE_DISCONNECTED,
     )) {
       return TileState.disconnected;
     }

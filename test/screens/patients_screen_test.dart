@@ -224,6 +224,45 @@ void main() {
     },
   );
 
+  testWidgets(
+    "shows a disconnect alert on the patient's card until it clears",
+    (tester) async {
+      final b = Backend()
+        ..follows = {
+          'patient_ids': ['p1'],
+          'wards': [],
+        };
+      await pumpScreen(tester, b);
+      b.goLive();
+      b.sockets.last.receive({
+        'alert': {
+          'alertId': 'disc-1',
+          'patientId': 'p1',
+          'metric': 'METRIC_DEVICE_CONNECTION',
+          'severity': 'SEVERITY_WARNING',
+          'value': 6,
+          'threshold': 5,
+        },
+      });
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Warning'), findsOneWidget);
+      expect(find.text('Device silent for 6 s'), findsOneWidget);
+
+      b.sockets.last.receive({
+        'alertCleared': {
+          'alertId': 'disc-1',
+          'patientId': 'p1',
+          'metric': 'METRIC_DEVICE_CONNECTION',
+          'severity': 'SEVERITY_WARNING',
+        },
+      });
+      await tester.pump(const Duration(seconds: 1));
+      expect(find.text('Warning'), findsNothing);
+      expect(find.textContaining('Device silent for'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
   testWidgets('closes the feed in the background and reconnects on return', (
     tester,
   ) async {

@@ -42,7 +42,7 @@ dependencies:
   pulsesync_schemas:
     git:
       url: git@github.com:HomeslicePorkchop/pulsesync-backend.git
-      ref: 12f7538bc71de25818d97a969826cc604504e8db
+      ref: c5980db27a6958e282466bce71d0239d23a4cb84
       path: gen/dart
   flutter_local_notifications: ^23.0.2
   sqflite: ^2.4.6
