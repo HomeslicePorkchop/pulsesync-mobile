@@ -11,8 +11,9 @@ import 'live_feed.dart';
 
 /// How long after an alert's vital was last out of range the alert stays
 /// active. Mirrors the stream workers' WORKERS_ALERT_CLEAR_AFTER (default
-/// 60 s); the app works it out itself, using the feed's AlertCleared only
-/// for disconnect alerts so far.
+/// 60 s), so it usually ends an alert before the workers' AlertCleared
+/// arrives; the clear ends it sooner when the app still sees the vital out
+/// of range (bounds not loaded yet, or a window it judges differently).
 const alertClearAfterMs = 60000;
 
 /// A patient with no frame for this long counts as disconnected, even
@@ -61,6 +62,7 @@ class ActiveAlert {
     required this.threshold,
     required this.above,
     required this.windowMs,
+    required this.detectedAt,
     required this.receivedAt,
     required this.lastBreachAt,
   });
@@ -82,6 +84,10 @@ class ActiveAlert {
 
   /// When this app received it.
   final int receivedAt;
+
+  /// When the rules engine raised it (hops.detected_at, the workers' clock),
+  /// or null if the alert doesn't say.
+  final int? detectedAt;
 
   /// When this app last saw the vital out of range (or received the alert).
   int lastBreachAt;
@@ -206,12 +212,13 @@ class WardState {
       case DeviceStatusEvent(:final status):
         _applyStatus(status);
       case AlertClearedEvent(:final cleared):
-        // Only disconnect alerts: vital-sign alerts still clear by this
-        // app's own clock (alertClearAfterMs).
+        // The workers have closed the condition, whatever this app makes of
+        // the vital. The clear names the condition's latest alert, so one
+        // for an alert a renotify has replaced leaves the condition open.
         final p = _patients[cleared.patientId];
-        if (p != null && p.disconnect?.id == cleared.alertId) {
-          p.disconnect = null;
-        }
+        if (p == null) break;
+        p.alerts.removeWhere((_, a) => a.id == cleared.alertId);
+        if (p.disconnect?.id == cleared.alertId) p.disconnect = null;
     }
   }
 
@@ -341,8 +348,21 @@ class WardState {
         : 0;
     final p = _patient(alert.patientId);
     // One condition per metric, severity and window, as in the workers; a
-    // renotification replaces the earlier alert.
-    p.alerts['${metric.name}:$severity:$windowMs'] = ActiveAlert(
+    // renotification replaces the earlier alert. An older alert arriving
+    // late doesn't: the API sends it with its clear again after it
+    // (internal/api/live.go, hub.alerted), which mustn't close the newer one.
+    // detected_at is the evaluating worker's clock, taken before it claims
+    // the condition, so this relies (as the API does) on renotifies being
+    // far further apart than the workers' clocks drift; at the default
+    // 5 min they are. If not, a newer alert can be skipped, and it ends on
+    // alertClearAfterMs rather than its clear.
+    final key = '${metric.name}:$severity:$windowMs';
+    final detectedAt = alert.hops.hasDetectedAt()
+        ? _ms(alert.hops.detectedAt)
+        : null;
+    final current = p.alerts[key]?.detectedAt;
+    if (detectedAt != null && current != null && detectedAt < current) return;
+    p.alerts[key] = ActiveAlert(
       id: alert.alertId,
       patientId: alert.patientId,
       metric: metric,
@@ -351,6 +371,7 @@ class WardState {
       threshold: alert.threshold,
       above: alert.value > alert.threshold,
       windowMs: windowMs,
+      detectedAt: detectedAt,
       receivedAt: now,
       lastBreachAt: now,
     );
