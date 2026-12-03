@@ -6,8 +6,16 @@ Android first. Staff sign in with their Firebase email and password, as on the d
 ## Setup
 
 1. Install Flutter 3.50 (stable), the version CI uses.
-2. Put the PulseSync Firebase project's Android config at `android/app/google-services.json`. Its package name must be `com.pulsesync.pulsesync_mobile`. It's committed on purpose: it identifies the Firebase project but holds no secrets.
-3. `flutter pub get`. `pulsesync_schemas` comes from the private `pulsesync-backend` repo over SSH, pinned to a commit in `pubspec.yaml`, so your SSH key needs read access to it.
+2. Install JDK 21 and point Flutter at it, e.g. with Homebrew:
+
+   ```sh
+   brew install openjdk@21
+   flutter config --jdk-dir="$(brew --prefix openjdk@21)"
+   ```
+
+   `flutter doctor -v` should then show Java 21 under "Android toolchain". Release builds need it: the Android lint that AGP 9.3 runs on them (`lintVitalAnalyzeRelease`) calls `List.removeLast()`, which Java 21 added, so on JDK 17 it fails with `NoSuchMethodError` (#18).
+3. Put the PulseSync Firebase project's Android config at `android/app/google-services.json`. Its package name must be `com.pulsesync.pulsesync_mobile`. It's committed on purpose: it identifies the Firebase project but holds no secrets.
+4. `flutter pub get`. `pulsesync_schemas` comes from the private `pulsesync-backend` repo over SSH, pinned to a commit in `pubspec.yaml`, so your SSH key needs read access to it.
 
 ## Running
 
