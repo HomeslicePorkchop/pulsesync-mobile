@@ -529,8 +529,8 @@ packages:
     dependency: "direct main"
     description:
       path: "gen/dart"
-      ref: "12f7538bc71de25818d97a969826cc604504e8db"
-      resolved-ref: "12f7538bc71de25818d97a969826cc604504e8db"
+      ref: c5980db27a6958e282466bce71d0239d23a4cb84
+      resolved-ref: c5980db27a6958e282466bce71d0239d23a4cb84
       url: "git@github.com:HomeslicePorkchop/pulsesync-backend.git"
     source: git
     version: "0.1.0"

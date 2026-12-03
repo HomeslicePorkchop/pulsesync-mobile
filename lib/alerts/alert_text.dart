@@ -5,6 +5,7 @@ import 'package:pulsesync_schemas/pulsesync_schemas.dart';
   Metric.METRIC_HEART_RATE => (name: 'Heart rate', unit: 'bpm', decimals: 0),
   Metric.METRIC_SPO2 => (name: 'SpO₂', unit: '%', decimals: 0),
   Metric.METRIC_TEMPERATURE => (name: 'Temperature', unit: '°C', decimals: 1),
+  Metric.METRIC_DEVICE_CONNECTION => (name: 'Device', unit: 's', decimals: 0),
   _ => (name: 'Vital sign', unit: '', decimals: 1),
 };
 
@@ -31,15 +32,27 @@ String severityLabel(Severity s) => switch (s) {
 /// (pulsesync-backend#39).
 bool hasReading(Alert a) => a.patientId.isNotEmpty;
 
+/// Whether the alert says a patient's device stopped sending, rather than
+/// that a vital crossed a threshold: its value is the seconds the device has
+/// been silent and its threshold the heartbeat timeout (pulsesync-backend#13).
+bool isDisconnect(Alert a) => a.metric == Metric.METRIC_DEVICE_CONNECTION;
+
 /// Whether the value crossed the threshold from above or below.
 String comparison(Alert a) => a.value < a.threshold ? 'below' : 'above';
 
-String alertTitle(Alert a) => hasReading(a)
+String alertTitle(Alert a) => isDisconnect(a)
+    ? '${severityLabel(a.severity)}: Device disconnected'
+    : hasReading(a)
     ? '${severityLabel(a.severity)}: ${metricInfo(a.metric).name} '
           '${formatValue(a.metric, a.value)}'
     : '${severityLabel(a.severity)}: ${metricInfo(a.metric).name} alert';
 
-String alertBody(Alert a) => hasReading(a)
+String alertBody(Alert a) => isDisconnect(a)
+    ? hasReading(a)
+          ? "Patient ${a.patientId}'s device has been silent for "
+                '${formatValue(a.metric, a.value)}'
+          : "A patient's device stopped sending; check the dashboard"
+    : hasReading(a)
     ? 'Patient ${a.patientId}, ${comparison(a)} '
           '${formatValue(a.metric, a.threshold)}'
     : 'Check the dashboard for the patient and reading';

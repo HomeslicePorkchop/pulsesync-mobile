@@ -20,9 +20,10 @@ LiveData frame(
   double? spo2,
   double? temp,
   String patientId = 'p1',
+  String deviceId = 'd1',
 }) => event({
   'telemetry': {
-    'deviceId': 'd1',
+    'deviceId': deviceId,
     'patientId': patientId,
     'heartRateBpm': ?hr,
     'spo2Percent': ?spo2,
@@ -54,6 +55,43 @@ LiveData alert(
 });
 
 const devices = ['d1'];
+
+String iso(int at) =>
+    DateTime.fromMillisecondsSinceEpoch(at, isUtc: true).toIso8601String();
+
+/// A device status from the heartbeat detector; lastSeenAt is when the
+/// device's last frame was ingested.
+LiveData status(String state, int lastSeenAt, {String deviceId = 'd1'}) =>
+    event({
+      'deviceStatus': {
+        'deviceId': deviceId,
+        'state': 'DEVICE_STATE_$state',
+        'lastSeenAt': iso(lastSeenAt),
+      },
+    });
+
+/// The detector's disconnect alert for a device whose last frame was
+/// ingested at silentSince.
+LiveData disconnect(String id, int silentSince, {double value = 6}) => event({
+  'alert': {
+    'alertId': id,
+    'patientId': 'p1',
+    'metric': 'METRIC_DEVICE_CONNECTION',
+    'severity': 'SEVERITY_WARNING',
+    'value': value,
+    'threshold': 5,
+    'hops': {'ingestedAt': iso(silentSince)},
+  },
+});
+
+LiveData cleared(String id) => event({
+  'alertCleared': {
+    'alertId': id,
+    'patientId': 'p1',
+    'metric': 'METRIC_DEVICE_CONNECTION',
+    'severity': 'SEVERITY_WARNING',
+  },
+});
 
 Threshold hrCritical(double min, double max) => Threshold(
   metric: VitalKey.heartRate,
@@ -218,23 +256,258 @@ void main() {
   test('uses device status from the heartbeat detector', () {
     final s = WardState();
     s.apply(frame(t0, hr: 72), t0);
-    s.apply(
-      event({
-        'deviceStatus': {
-          'deviceId': 'd1',
-          'state': 'DEVICE_STATE_DISCONNECTED',
-        },
-      }),
-      t0,
-    );
+    s.apply(status('DISCONNECTED', t0), t0);
     expect(s.tileState('p1', devices, t0, t0), TileState.disconnected);
-    s.apply(
-      event({
-        'deviceStatus': {'deviceId': 'd1', 'state': 'DEVICE_STATE_ONLINE'},
-      }),
-      t0,
-    );
+    s.apply(status('ONLINE', t0 + second), t0);
     expect(s.tileState('p1', devices, t0, t0), TileState.normal);
+  });
+
+  group('keeps the device status with the latest last_seen_at', () {
+    test('so a late ONLINE from before a disconnect changes nothing', () {
+      final s = WardState();
+      s.apply(status('DISCONNECTED', t0), t0);
+      s.apply(status('ONLINE', t0 - second), t0);
+      expect(s.tileState('p1', devices, t0, t0), TileState.disconnected);
+    });
+
+    test('and on a tie the DISCONNECTED one, whichever came first', () {
+      for (final order in [
+        ['ONLINE', 'DISCONNECTED'],
+        ['DISCONNECTED', 'ONLINE'],
+      ]) {
+        final s = WardState();
+        for (final state in order) {
+          s.apply(status(state, t0), t0);
+        }
+        expect(
+          s.tileState('p1', devices, t0, t0),
+          TileState.disconnected,
+          reason: '$order',
+        );
+      }
+    });
+
+    test('and a duplicate changes nothing', () {
+      final s = WardState();
+      s.apply(status('DISCONNECTED', t0), t0);
+      s.apply(status('ONLINE', t0 + second), t0);
+      s.apply(status('DISCONNECTED', t0), t0);
+      expect(s.tileState('p1', devices, t0, t0), TileState.waiting);
+      s.apply(status('ONLINE', t0 + second), t0);
+      expect(s.tileState('p1', devices, t0, t0), TileState.waiting);
+    });
+
+    test('nor does one after a frame brought the device back', () {
+      final s = WardState();
+      s.apply(status('DISCONNECTED', t0), t0);
+      s.apply(frame(t0 + 3 * second, hr: 72), t0 + 3 * second);
+      s.apply(status('DISCONNECTED', t0), t0 + 3 * second);
+      expect(s.tileState('p1', devices, t0 + 3 * second, t0), TileState.normal);
+      // A new silence still counts.
+      s.apply(status('DISCONNECTED', t0 + 3 * second), t0 + 9 * second);
+      expect(
+        s.tileState('p1', devices, t0 + 9 * second, t0),
+        TileState.disconnected,
+      );
+    });
+
+    test('while a newer frame still marks the device connected', () {
+      final s = WardState();
+      s.apply(status('DISCONNECTED', t0), t0);
+      // The last frame before the silence, reaching the feed late.
+      s.apply(frame(t0, hr: 72), t0);
+      expect(s.tileState('p1', devices, t0, t0), TileState.disconnected);
+      s.apply(frame(t0 + second, hr: 72), t0 + second);
+      expect(s.tileState('p1', devices, t0 + second, t0), TileState.normal);
+    });
+  });
+
+  group('a disconnect alert', () {
+    test(
+      'shows on the card with the seconds silent, apart from the vitals',
+      () {
+        final s = WardState();
+        s.apply(frame(t0, hr: 72), t0);
+        s.apply(disconnect('d-a', t0, value: 6), t0 + 6 * second);
+        expect(s.alerts('p1'), isEmpty);
+        expect(
+          s.tileState('p1', devices, t0 + 6 * second, t0),
+          TileState.warning,
+        );
+        expect(
+          s
+              .disconnectAlert('p1', devices, t0 + 9 * second)!
+              .silentFor(t0 + 9 * second),
+          9,
+        );
+        // The vital-sign clear clock doesn't touch it.
+        s.expire(t0 + 10 * 60 * second);
+        expect(
+          s.disconnectAlert('p1', devices, t0 + 10 * 60 * second)?.id,
+          'd-a',
+        );
+        // A critical vital still outranks it.
+        s.apply(alert('v', value: 85, threshold: 90), t0 + 7 * second);
+        expect(
+          s.tileState('p1', devices, t0 + 7 * second, t0),
+          TileState.critical,
+        );
+      },
+    );
+
+    test('is replaced when it renotifies', () {
+      final s = WardState();
+      s.apply(disconnect('d-a', t0, value: 6), t0 + 6 * second);
+      s.apply(disconnect('d-b', t0, value: 306), t0 + 306 * second);
+      final d = s.disconnectAlert('p1', devices, t0 + 306 * second)!;
+      expect(d.id, 'd-b');
+      expect(d.silentFor(t0 + 306 * second), 306);
+    });
+
+    test('goes away on its AlertCleared, not on an earlier one', () {
+      final s = WardState();
+      s.apply(disconnect('d-a', t0), t0);
+      s.apply(disconnect('d-b', t0), t0);
+      s.apply(cleared('d-a'), t0);
+      expect(s.disconnectAlert('p1', devices, t0)?.id, 'd-b');
+      s.apply(cleared('d-b'), t0);
+      expect(s.disconnectAlert('p1', devices, t0), isNull);
+      expect(s.tileState('p1', devices, t0, t0), TileState.waiting);
+    });
+
+    test("goes away once the patient's devices are sending again", () {
+      final s = WardState();
+      // The spare never sends. It mustn't hold the alert up.
+      const listed = ['d1', 'spare'];
+      s.apply(disconnect('d-a', t0), t0 + 6 * second);
+      // The silent device's last frame, arriving late, isn't a return.
+      s.apply(frame(t0, hr: 72), t0 + 6 * second);
+      expect(s.disconnectAlert('p1', listed, t0 + 6 * second), isNotNull);
+      s.apply(status('DISCONNECTED', t0), t0 + 6 * second);
+      expect(s.disconnectAlert('p1', listed, t0 + 6 * second), isNotNull);
+      s.apply(frame(t0 + 7 * second, hr: 72), t0 + 7 * second);
+      expect(s.disconnectAlert('p1', listed, t0 + 7 * second), isNull);
+      expect(s.tileState('p1', listed, t0 + 7 * second, t0), TileState.normal);
+    });
+
+    test('goes away when its device sends again without a status', () {
+      final s = WardState();
+      s.apply(disconnect('d-a', t0), t0 + 6 * second);
+      s.apply(frame(t0, hr: 72), t0 + 6 * second);
+      expect(s.disconnectAlert('p1', devices, t0 + 6 * second), isNotNull);
+      s.apply(frame(t0 + 7 * second, hr: 72), t0 + 7 * second);
+      expect(s.disconnectAlert('p1', devices, t0 + 7 * second), isNull);
+    });
+
+    test('stays while another of the patient\'s devices is disconnected', () {
+      final s = WardState();
+      const both = ['d1', 'd2'];
+      s.apply(disconnect('d-a', t0), t0 + 6 * second);
+      s.apply(status('DISCONNECTED', t0, deviceId: 'd2'), t0 + 6 * second);
+      // d1 keeps sending; d2 is the silent one.
+      s.apply(frame(t0 + 7 * second, hr: 72), t0 + 7 * second);
+      expect(s.disconnectAlert('p1', both, t0 + 7 * second), isNotNull);
+    });
+
+    test("isn't hidden by another device's frames without a status", () {
+      final s = WardState();
+      const both = ['d1', 'd2'];
+      s.apply(frame(t0, hr: 72), t0);
+      // A renotify after the feed missed d1's DISCONNECTED status.
+      s.apply(disconnect('d-b', t0, value: 300), t0 + 300 * second);
+      s.apply(
+        frame(t0 + 301 * second, hr: 72, deviceId: 'd2'),
+        t0 + 301 * second,
+      );
+      expect(s.disconnectAlert('p1', both, t0 + 301 * second)?.id, 'd-b');
+      // Once d1 sends again too, both are back.
+      s.apply(frame(t0 + 302 * second, hr: 72), t0 + 302 * second);
+      expect(s.disconnectAlert('p1', both, t0 + 302 * second), isNull);
+    });
+
+    test('stays when the device stopped again, though the alert says it '
+        'went silent earlier', () {
+      final s = WardState();
+      // Ingest's clock ahead: the workers capped both frames' arrival, so
+      // the alert dates the silence from the first of them.
+      s.apply(frame(t0, hr: 72), t0);
+      s.apply(frame(t0 + second, hr: 72), t0 + second);
+      s.apply(disconnect('d-a', t0), t0 + 7 * second);
+      expect(s.disconnectAlert('p1', devices, t0 + 7 * second)?.id, 'd-a');
+      // Sending again hides it.
+      s.apply(frame(t0 + 8 * second, hr: 72), t0 + 8 * second);
+      expect(s.disconnectAlert('p1', devices, t0 + 8 * second), isNull);
+    });
+
+    test("stays while a device that went silent later hasn't sent", () {
+      final s = WardState();
+      const both = ['d1', 'd2'];
+      s.apply(frame(t0, hr: 72), t0);
+      s.apply(
+        frame(t0 + 60 * second, hr: 72, deviceId: 'd2'),
+        t0 + 60 * second,
+      );
+      // d1's renotify, after d2's own alert and status were missed; d1 is
+      // back without its clear.
+      s.apply(disconnect('d-a2', t0, value: 300), t0 + 300 * second);
+      s.apply(frame(t0 + 301 * second, hr: 72), t0 + 301 * second);
+      expect(s.disconnectAlert('p1', both, t0 + 301 * second)?.id, 'd-a2');
+    });
+
+    test('counts the seconds silent as the notification rounds them', () {
+      final s = WardState();
+      s.apply(disconnect('d-a', t0, value: 6.5), t0);
+      final d = s.disconnectAlert('p1', devices, t0)!;
+      expect(d.silentFor(t0), 7);
+      expect(d.silentFor(t0 + 499), 7);
+      expect(d.silentFor(t0 + 500), 7);
+      expect(d.silentFor(t0 + 1000), 8);
+    });
+
+    test('without the time the silence began, stays until it clears', () {
+      final s = WardState();
+      s.apply(
+        event({
+          'alert': {
+            'alertId': 'd-a',
+            'patientId': 'p1',
+            'metric': 'METRIC_DEVICE_CONNECTION',
+            'severity': 'SEVERITY_WARNING',
+            'value': 6,
+            'threshold': 5,
+          },
+        }),
+        t0,
+      );
+      s.apply(frame(t0 + 7 * second, hr: 72), t0 + 7 * second);
+      expect(s.disconnectAlert('p1', devices, t0 + 7 * second)?.id, 'd-a');
+      s.apply(
+        event({
+          'alert_cleared': {'alertId': 'd-a', 'patientId': 'p1'},
+        }),
+        t0 + 7 * second,
+      );
+      expect(s.disconnectAlert('p1', devices, t0 + 7 * second), isNull);
+    });
+
+    test("can't break the card with a value that isn't a number", () {
+      final s = WardState();
+      for (final value in ['NaN', 'Infinity', '-5']) {
+        s.apply(
+          event({
+            'alert': {
+              'alertId': 'd-$value',
+              'patientId': 'p1',
+              'metric': 'METRIC_DEVICE_CONNECTION',
+              'severity': 'SEVERITY_WARNING',
+              'value': value,
+            },
+          }),
+          t0,
+        );
+        expect(s.disconnectAlert('p1', devices, t0)!.silentFor(t0), 0);
+      }
+    });
   });
 
   test('still shows an alert for a disconnected patient, and patients without devices', () {

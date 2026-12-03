@@ -34,8 +34,8 @@ enum LiveStatus {
   stopped,
 }
 
-/// A telemetry, alert or device-status event (not the feed's own
-/// acknowledgements).
+/// A telemetry, alert, alert-cleared or device-status event (not the feed's
+/// own acknowledgements).
 sealed class LiveData {
   const LiveData();
 }
@@ -53,6 +53,11 @@ class AlertEvent extends LiveData {
 class DeviceStatusEvent extends LiveData {
   const DeviceStatusEvent(this.status);
   final DeviceStatus status;
+}
+
+class AlertClearedEvent extends LiveData {
+  const AlertClearedEvent(this.cleared);
+  final AlertCleared cleared;
 }
 
 /// What the feed receives events for: every patient in these wards, plus
@@ -446,6 +451,13 @@ LiveMessage? decodeLiveEvent(String message) {
     if (json['alert'] case final Object v) {
       return DataMessage(
         AlertEvent(Alert()..mergeFromProto3Json(v, ignoreUnknownFields: true)),
+      );
+    }
+    if (json['alertCleared'] ?? json['alert_cleared'] case final Object v) {
+      return DataMessage(
+        AlertClearedEvent(
+          AlertCleared()..mergeFromProto3Json(v, ignoreUnknownFields: true),
+        ),
       );
     }
     if (json['deviceStatus'] ?? json['device_status'] case final Object v) {

@@ -78,6 +78,14 @@ class PatientCard extends StatelessWidget {
     final colors = Theme.of(context).colorScheme;
     final color = stateColor(state, colors);
     final vitals = live.state.latest(patient.id);
+    final disconnect = live.state.disconnectAlert(
+      patient.id,
+      patient.deviceIds,
+      live.now,
+    );
+    final silent = disconnect == null
+        ? null
+        : 'Device silent for ${disconnect.silentFor(live.now)} s';
     final dim = state == TileState.disconnected || state == TileState.stale;
     return Card(
       shape: RoundedRectangleBorder(
@@ -93,7 +101,7 @@ class PatientCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(12),
         onTap: onTap,
         child: Semantics(
-          label: '${patient.name}: $label',
+          label: '${patient.name}: $label${silent == null ? '' : ', $silent'}',
           child: Padding(
             padding: const EdgeInsets.all(16),
             child: Column(
@@ -135,6 +143,14 @@ class PatientCard extends StatelessWidget {
                     ],
                   ),
                 ),
+                if (silent != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    silent,
+                    style: Theme.of(context).textTheme.labelMedium
+                        ?.copyWith(color: color),
+                  ),
+                ],
               ],
             ),
           ),
