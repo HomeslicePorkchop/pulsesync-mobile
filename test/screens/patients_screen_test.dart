@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:pulsesync_mobile/api/api_client.dart';
 import 'package:pulsesync_mobile/live/live_feed.dart';
 import 'package:pulsesync_mobile/screens/patients_screen.dart';
+import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
 /// A socket the test drives.
 class TestSocket implements LiveSocket {
@@ -119,7 +120,7 @@ class Backend {
   LiveFeed createFeed({
     required void Function(LiveData) onData,
     required void Function(LiveStatus) onStatus,
-    required void Function(List<String>) onSubscribed,
+    required void Function(List<String>, List<Alert>) onSubscribed,
   }) => LiveFeed(
     url: Uri.parse('wss://api.example.com/v1/live'),
     getToken: (_) async => 'tok',
@@ -262,6 +263,54 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     },
   );
+
+  testWidgets('keeps the disconnect after its clear while the device is still '
+      'disconnected, without its seconds', (tester) async {
+    final b = Backend()
+      ..follows = {
+        'patient_ids': ['p1'],
+        'wards': [],
+      };
+    await pumpScreen(tester, b);
+    b.goLive();
+    b.sockets.last
+      ..receive({
+        'deviceStatus': {
+          'deviceId': 'd1',
+          'state': 'DEVICE_STATE_DISCONNECTED',
+          'lastSeenAt': '2026-11-10T12:00:00Z',
+        },
+      })
+      ..receive({
+        'alert': {
+          'alertId': 'disc-1',
+          'patientId': 'p1',
+          'metric': 'METRIC_DEVICE_CONNECTION',
+          'severity': 'SEVERITY_WARNING',
+          'value': 6,
+          'threshold': 5,
+        },
+      })
+      ..receive({
+        'alertCleared': {'alertId': 'disc-1', 'patientId': 'p1'},
+      });
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Warning'), findsOneWidget);
+    expect(find.text('Device silent'), findsOneWidget);
+    expect(find.textContaining('Device silent for'), findsNothing);
+
+    b.sockets.last.receive({
+      'deviceStatus': {
+        'deviceId': 'd1',
+        'state': 'DEVICE_STATE_ONLINE',
+        'lastSeenAt': '2026-11-10T12:00:30Z',
+      },
+    });
+    await tester.pump(const Duration(seconds: 1));
+    expect(find.text('Warning'), findsNothing);
+    expect(find.textContaining('Device silent'), findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
 
   testWidgets('closes the feed in the background and reconnects on return', (
     tester,

@@ -163,8 +163,10 @@ class LiveFeed {
   final void Function(LiveData data) onData;
   final void Function(LiveStatus status) onStatus;
 
-  /// The patients the server says the subscription covers.
-  final void Function(List<String> patientIds)? onSubscribed;
+  /// The patients the server says the subscription covers, and the latest
+  /// alert of each of their open conditions as of then.
+  final void Function(List<String> patientIds, List<Alert> openAlerts)?
+  onSubscribed;
   final LiveSocketConnector _connect;
   final double Function() _random;
   final DateTime Function() _now;
@@ -272,7 +274,7 @@ class LiveFeed {
       return;
     }
     switch (event) {
-      case SubscribedMessage(:final patientIds):
+      case SubscribedMessage(:final patientIds, :final openAlerts):
         if (!_authenticated) {
           // The reply to the first auth: now say what to receive.
           _authenticated = true;
@@ -281,7 +283,7 @@ class LiveFeed {
           if (_socket case final socket?) _sendSubscribe(socket);
           onStatus(LiveStatus.live);
         } else {
-          onSubscribed?.call(patientIds);
+          onSubscribed?.call(patientIds, openAlerts);
         }
       case DataMessage(:final data):
         onData(data);
@@ -417,10 +419,13 @@ sealed class LiveMessage {
   const LiveMessage();
 }
 
-/// Acknowledges an auth or subscribe, with the patients now covered.
+/// Acknowledges an auth or subscribe, with the patients now covered and
+/// their open alerts: the latest alert of each open condition at the moment
+/// of the ack. Every event after it is newer.
 class SubscribedMessage extends LiveMessage {
-  const SubscribedMessage(this.patientIds);
+  const SubscribedMessage(this.patientIds, [this.openAlerts = const []]);
   final List<String> patientIds;
+  final List<Alert> openAlerts;
 }
 
 class DataMessage extends LiveMessage {
@@ -439,7 +444,25 @@ LiveMessage? decodeLiveEvent(String message) {
     // here and each payload with its own exported type.
     if (json['subscribed'] case final Map<String, dynamic> s) {
       final ids = s['patientIds'] ?? s['patient_ids'] ?? const [];
-      return SubscribedMessage([for (final id in ids as List) id as String]);
+      final open = switch (s['openAlerts'] ?? s['open_alerts']) {
+        final List l => l,
+        _ => const [],
+      };
+      final alerts = <Alert>[];
+      for (final a in open) {
+        // One unreadable alert mustn't cost the ack the rest: it would leave
+        // the cards' alerts out of date, and the covered patients unknown.
+        try {
+          alerts.add(
+            Alert()..mergeFromProto3Json(a, ignoreUnknownFields: true),
+          );
+        } catch (_) {
+          debugPrint('live feed: unreadable open alert');
+        }
+      }
+      return SubscribedMessage([
+        for (final id in ids as List) id as String,
+      ], alerts);
     }
     if (json['telemetry'] case final Object v) {
       return DataMessage(

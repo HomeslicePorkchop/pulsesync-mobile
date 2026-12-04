@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
+import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
 import '../api/models.dart';
 import 'live_feed.dart';
@@ -17,14 +18,17 @@ const _renderEvery = Duration(seconds: 1);
 typedef LiveFeedFactory = LiveFeed Function({
   required void Function(LiveData data) onData,
   required void Function(LiveStatus status) onStatus,
-  required void Function(List<String> patientIds) onSubscribed,
+  required void Function(List<String> patientIds, List<Alert> openAlerts)
+  onSubscribed,
 });
 
 /// Streams live events for a subscription into a [WardState], notifying
 /// about once a second. Alerts only clear while the feed is up, and their
-/// clear clocks restart when it reconnects (see [WardState.resume]). When an
-/// alert arrives for a patient whose rules aren't loaded or don't match it,
-/// their thresholds are fetched (see [RulesLoader]).
+/// clear clocks restart when it reconnects (see [WardState.resume]). Each
+/// subscribe ack brings the covered patients' alerts up to date with the
+/// server's open ones (see [WardState.replaceAlerts]). When an alert
+/// arrives for a patient whose rules aren't loaded or don't match it, their
+/// thresholds are fetched (see [RulesLoader]).
 ///
 /// The phone's app may be paused at any time: [pause] closes the feed (an
 /// Android app in the background can't count on its socket anyway) and
@@ -43,10 +47,7 @@ class LiveWard extends ChangeNotifier {
     _feed = createFeed(
       onData: _onData,
       onStatus: _onStatus,
-      onSubscribed: (ids) {
-        covered = ids.toSet();
-        notifyListeners();
-      },
+      onSubscribed: _onSubscribed,
     );
   }
 
@@ -114,6 +115,16 @@ class LiveWard extends ChangeNotifier {
     for (final l in [..._dataListeners]) {
       l(data, t);
     }
+  }
+
+  void _onSubscribed(List<String> patientIds, List<Alert> openAlerts) {
+    if (_disposed) return;
+    // Only for alerts the ack added: one held already asked when it came.
+    for (final id in state.replaceAlerts(patientIds, openAlerts, _now())) {
+      if (state.needsRules(id)) _rules.request(id);
+    }
+    covered = patientIds.toSet();
+    notifyListeners();
   }
 
   void _onStatus(LiveStatus next) {

@@ -7,6 +7,7 @@ import 'dart:math';
 import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pulsesync_mobile/live/live_feed.dart';
+import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
 const minute = Duration(minutes: 1);
 
@@ -58,7 +59,10 @@ class Setup {
       },
       onData: data.add,
       onStatus: statuses.add,
-      onSubscribed: subscribed.add,
+      onSubscribed: (ids, open) {
+        subscribed.add(ids);
+        openAlerts.add(open);
+      },
       connect: (url, {required onMessage, required onClose}) {
         final s = FakeSocket(onMessage, onClose);
         sockets.add(s);
@@ -75,6 +79,7 @@ class Setup {
   final statuses = <LiveStatus>[];
   final data = <LiveData>[];
   final subscribed = <List<String>>[];
+  final openAlerts = <List<Alert>>[];
   final tokenCalls = <bool>[];
 
   FakeSocket get last => sockets.last;
@@ -121,6 +126,25 @@ void main() {
         },
       });
       expect(t.subscribed.single, ['p1', 'p9']);
+      expect(t.openAlerts.single, isEmpty);
+    });
+  });
+
+  test("passes on a subscribe ack's open alerts", () {
+    fakeAsync((async) {
+      final t = Setup(async)..feed.start();
+      async.flushMicrotasks();
+      t.connect();
+      t.last.receive({
+        'subscribed': {
+          'patientIds': ['p1'],
+          'openAlerts': [
+            {'alertId': 'a1', 'patientId': 'p1', 'metric': 'METRIC_SPO2'},
+          ],
+        },
+      });
+      expect(t.subscribed.single, ['p1']);
+      expect(t.openAlerts.single.single.alertId, 'a1');
     });
   });
 
@@ -374,6 +398,33 @@ void main() {
     });
   });
 
+  test("passes on a re-auth ack's open alerts", () {
+    fakeAsync((async) {
+      final t = Setup(async)..feed.start();
+      async.flushMicrotasks();
+      t.connect();
+      // The server acks a token refresh with the current subscription's
+      // patients and open alerts.
+      t.last.receive({
+        'subscribed': {
+          'patientIds': ['p1'],
+          'openAlerts': [
+            {'alertId': 'a1', 'patientId': 'p1'},
+          ],
+        },
+      });
+      t.last.receive({
+        'subscribed': {
+          'patientIds': ['p1'],
+        },
+      });
+      expect(t.openAlerts.map((o) => [for (final a in o) a.alertId]), [
+        ['a1'],
+        <String>[],
+      ]);
+    });
+  });
+
   test('refreshes an old cached token before it runs out', () {
     fakeAsync((async) {
       late Setup t;
@@ -543,6 +594,84 @@ void main() {
       liveUrl(Uri.parse('https://api.example.org/gw')).toString(),
       'wss://api.example.org/gw/v1/live',
     );
+  });
+
+  group("decodeLiveEvent reads a subscribed ack's open alerts", () {
+    SubscribedMessage decode(Map<String, Object?> json) =>
+        decodeLiveEvent(jsonEncode(json))! as SubscribedMessage;
+
+    test('in camelCase', () {
+      final m = decode({
+        'subscribed': {
+          'patientIds': ['p1'],
+          'openAlerts': [
+            {
+              'alertId': 'a1',
+              'patientId': 'p1',
+              'metric': 'METRIC_DEVICE_CONNECTION',
+              'severity': 'SEVERITY_WARNING',
+              'value': 6,
+            },
+          ],
+        },
+      });
+      expect(m.patientIds, ['p1']);
+      final a = m.openAlerts.single;
+      expect(a.alertId, 'a1');
+      expect(a.metric, Metric.METRIC_DEVICE_CONNECTION);
+      expect(a.value, 6);
+    });
+
+    test('in snake_case', () {
+      final m = decode({
+        'subscribed': {
+          'patient_ids': ['p1'],
+          'open_alerts': [
+            {
+              'alert_id': 'a1',
+              'patient_id': 'p1',
+              'metric': 'METRIC_SPO2',
+              'hops': {'detected_at': '2026-11-10T12:00:00Z'},
+            },
+          ],
+        },
+      });
+      expect(m.patientIds, ['p1']);
+      final a = m.openAlerts.single;
+      expect(a.alertId, 'a1');
+      expect(a.patientId, 'p1');
+      expect(a.hops.hasDetectedAt(), isTrue);
+    });
+
+    test('skipping one it can\'t read, and keeping the rest', () {
+      final m = decode({
+        'subscribed': {
+          'patientIds': ['p1'],
+          'openAlerts': [
+            {'alertId': 123},
+            'x',
+            {'alertId': 'a2', 'patientId': 'p1'},
+          ],
+        },
+      });
+      expect(m.patientIds, ['p1']);
+      expect(m.openAlerts.map((a) => a.alertId), ['a2']);
+    });
+
+    test('as none when they aren\'t a list, keeping the patients', () {
+      final m = decode({
+        'subscribed': {
+          'patientIds': ['p1'],
+          'openAlerts': {'alertId': 'a1'},
+        },
+      });
+      expect(m.patientIds, ['p1']);
+      expect(m.openAlerts, isEmpty);
+    });
+
+    test('as none when the ack has none', () {
+      expect(decode({'subscribed': {}}).openAlerts, isEmpty);
+    });
   });
 
   test('tokenTimes reads the lifetime and expiry, or null', () {
