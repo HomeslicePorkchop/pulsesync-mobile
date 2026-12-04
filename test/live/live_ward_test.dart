@@ -21,7 +21,7 @@ class Sock implements LiveSocket {
 }
 
 class Setup {
-  Setup(this.async) {
+  Setup(this.async, {this.rules}) {
     ward = LiveWard(
       createFeed:
           ({required onData, required onStatus, required onSubscribed}) =>
@@ -41,13 +41,18 @@ class Setup {
               ),
       fetchRules: (id) {
         rulesAsked.add(id);
-        return Completer<List<Threshold>>().future;
+        return rules == null
+            ? Completer<List<Threshold>>().future
+            : Future.value(rules);
       },
       now: () => clock.now().millisecondsSinceEpoch,
     )..addListener(() => notified++);
   }
 
   final FakeAsync async;
+
+  /// What a rules fetch returns; by default it never does.
+  final List<Threshold>? rules;
   late final clock = async.getClock(DateTime.utc(2026, 11, 17, 9));
   late final LiveWard ward;
   final sockets = <Sock>[];
@@ -136,6 +141,85 @@ void main() {
       expect(t.ward.state.alerts('p1'), hasLength(1));
       async.elapse(const Duration(seconds: 1));
       expect(t.ward.state.alerts('p1'), isEmpty);
+      t.ward.dispose();
+    });
+  });
+
+  test("brings the cards' alerts up to date with each ack's open ones", () {
+    fakeAsync((async) {
+      final t = Setup(async)..ward.start(sub);
+      t.goLive();
+      t.sockets.last.receive({
+        'subscribed': {
+          'patientIds': ['p1'],
+          'openAlerts': [
+            {
+              'alertId': 'a',
+              'patientId': 'p1',
+              'metric': 'METRIC_SPO2',
+              'severity': 'SEVERITY_CRITICAL',
+              'value': 85,
+              'threshold': 90,
+            },
+            {
+              'alertId': 'd',
+              'patientId': 'p1',
+              'metric': 'METRIC_DEVICE_CONNECTION',
+              'severity': 'SEVERITY_WARNING',
+              'value': 6,
+              'threshold': 5,
+            },
+          ],
+        },
+      });
+      expect(t.ward.state.alerts('p1').single.id, 'a');
+      expect(t.ward.state.disconnectAlert('p1', ['d1'], t.now)?.id, 'd');
+      expect(t.rulesAsked, ['p1']);
+
+      // Both close while the feed is down; the ack after the reconnect no
+      // longer lists them.
+      t.sockets.last.onClose(1006, '');
+      async.elapse(const Duration(seconds: 1));
+      expect(t.sockets, hasLength(2));
+      t.goLive();
+      t.sockets.last.receive({
+        'subscribed': {
+          'patient_ids': ['p1'],
+          'open_alerts': <Object>[],
+        },
+      });
+      expect(t.ward.state.alerts('p1'), isEmpty);
+      expect(t.ward.state.disconnectAlert('p1', ['d1'], t.now), isNull);
+      expect(t.ward.covered, {'p1'});
+      t.ward.dispose();
+    });
+  });
+
+  test("doesn't ask again for rules on an ack listing an alert it holds", () {
+    fakeAsync((async) {
+      // Rules that don't match the alert, so it keeps no bounds.
+      final t = Setup(async, rules: const [])..ward.start(sub);
+      t.goLive();
+      final spo2 = {
+        'alertId': 'a',
+        'patientId': 'p1',
+        'metric': 'METRIC_SPO2',
+        'severity': 'SEVERITY_CRITICAL',
+        'value': 85,
+        'threshold': 90,
+      };
+      t.sockets.last.receive({'alert': spo2});
+      async.flushMicrotasks();
+      expect(t.rulesAsked, ['p1']);
+      expect(t.ward.state.needsRules('p1'), isTrue);
+      t.sockets.last.receive({
+        'subscribed': {
+          'patientIds': ['p1'],
+          'openAlerts': [spo2],
+        },
+      });
+      async.flushMicrotasks();
+      expect(t.rulesAsked, ['p1']);
       t.ward.dispose();
     });
   });

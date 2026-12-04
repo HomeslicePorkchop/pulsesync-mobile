@@ -6,6 +6,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:pulsesync_mobile/api/models.dart';
 import 'package:pulsesync_mobile/live/live_feed.dart';
 import 'package:pulsesync_mobile/live/ward_state.dart';
+import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
 final t0 = DateTime.utc(2026, 11, 10, 12).millisecondsSinceEpoch;
 const second = 1000;
@@ -91,6 +92,19 @@ LiveData cleared(String id) => event({
     'metric': 'METRIC_DEVICE_CONNECTION',
     'severity': 'SEVERITY_WARNING',
   },
+});
+
+/// An alert as it comes in a subscribe ack's openAlerts.
+Alert openAlert(Map<String, Object?> json) =>
+    Alert()..mergeFromProto3Json(json, ignoreUnknownFields: true);
+
+Alert openSpo2(String id, {String patientId = 'p1'}) => openAlert({
+  'alertId': id,
+  'patientId': patientId,
+  'metric': 'METRIC_SPO2',
+  'severity': 'SEVERITY_CRITICAL',
+  'value': 85,
+  'threshold': 90,
 });
 
 Threshold hrCritical(double min, double max) => Threshold(
@@ -515,6 +529,64 @@ void main() {
       expect(s.disconnectAlert('p1', both, t0 + 7 * second), isNotNull);
     });
 
+    test(
+      "stays after its AlertCleared while another device is still silent",
+      () {
+        final s = WardState();
+        const both = ['d1', 'd2'];
+        // d2 goes silent, then d1: d1's alert replaces d2's, as the detector
+        // keys them per patient.
+        s.apply(status('DISCONNECTED', t0, deviceId: 'd2'), t0 + 6 * second);
+        s.apply(disconnect('d-b', t0), t0 + 6 * second);
+        s.apply(status('DISCONNECTED', t0 + 2 * second), t0 + 8 * second);
+        s.apply(disconnect('d-a', t0 + 2 * second), t0 + 8 * second);
+        // d1 comes back; its clear may arrive before its status.
+        s.apply(cleared('d-a'), t0 + 20 * second);
+        expect(s.disconnectAlert('p1', both, t0 + 20 * second)?.id, 'd-a');
+        s.apply(status('ONLINE', t0 + 20 * second), t0 + 20 * second);
+        s.apply(frame(t0 + 20 * second, hr: 72), t0 + 20 * second);
+        expect(s.disconnectAlert('p1', both, t0 + 21 * second)?.id, 'd-a');
+        expect(
+          s.tileState('p1', both, t0 + 21 * second, t0),
+          TileState.warning,
+        );
+        // Then d2 comes back too.
+        s.apply(
+          status('ONLINE', t0 + 30 * second, deviceId: 'd2'),
+          t0 + 30 * second,
+        );
+        expect(s.disconnectAlert('p1', both, t0 + 30 * second), isNull);
+        // A new silence of d2's isn't the one the alert was kept for: its own
+        // alert follows.
+        s.apply(
+          status('DISCONNECTED', t0 + 40 * second, deviceId: 'd2'),
+          t0 + 46 * second,
+        );
+        expect(s.disconnectAlert('p1', both, t0 + 46 * second), isNull);
+      },
+    );
+
+    test('with one device, stays after a clear that beats its ONLINE status, '
+        'without its seconds', () {
+      final s = WardState();
+      s.apply(status('DISCONNECTED', t0), t0 + 6 * second);
+      s.apply(disconnect('d-a', t0), t0 + 6 * second);
+      s.apply(cleared('d-a'), t0 + 20 * second);
+      final d = s.disconnectAlert('p1', devices, t0 + 20 * second)!;
+      expect(d.cleared, isTrue);
+      s.apply(status('ONLINE', t0 + 20 * second), t0 + 20 * second);
+      expect(s.disconnectAlert('p1', devices, t0 + 20 * second), isNull);
+    });
+
+    test('with one device, goes once a frame shows it back', () {
+      final s = WardState();
+      s.apply(status('DISCONNECTED', t0), t0 + 6 * second);
+      s.apply(disconnect('d-a', t0), t0 + 6 * second);
+      s.apply(cleared('d-a'), t0 + 20 * second);
+      s.apply(frame(t0 + 20 * second, hr: 72), t0 + 20 * second);
+      expect(s.disconnectAlert('p1', devices, t0 + 20 * second), isNull);
+    });
+
     test("isn't hidden by another device's frames without a status", () {
       final s = WardState();
       const both = ['d1', 'd2'];
@@ -806,6 +878,179 @@ void main() {
       s.apply(frame(at, hr: 72), at);
     }
     expect(s.bufferedFrames('p1'), 20 * 3 * 60);
+  });
+
+  group("a subscribe ack's open alerts", () {
+    test('show on the card right away, a disconnect counted from when it was '
+        'raised', () {
+      final s = WardState();
+      s.replaceAlerts(
+        ['p1'],
+        [
+          openSpo2('a1'),
+          openAlert({
+            'alertId': 'd-a',
+            'patientId': 'p1',
+            'metric': 'METRIC_DEVICE_CONNECTION',
+            'severity': 'SEVERITY_WARNING',
+            'value': 6,
+            'threshold': 5,
+            'hops': {'detectedAt': iso(t0)},
+          }),
+        ],
+        t0 + 60 * second,
+      );
+      expect(s.alerts('p1').single.id, 'a1');
+      final d = s.disconnectAlert('p1', devices, t0 + 60 * second)!;
+      expect(d.id, 'd-a');
+      expect(d.silentFor(t0 + 60 * second), 66);
+      expect(
+        s.tileState('p1', devices, t0 + 60 * second, t0 + 60 * second),
+        TileState.critical,
+      );
+      expect(s.needsRules('p1'), isTrue);
+    });
+
+    test('drop the alerts held that are no longer open, and keep the rest '
+        'as they are', () {
+      final s = WardState();
+      s.apply(alert('a1', value: 85, threshold: 90), t0);
+      s.apply(
+        alert('w1', severity: 'SEVERITY_WARNING', value: 93, threshold: 94),
+        t0,
+      );
+      s.apply(disconnect('d-a', t0), t0);
+      final kept = s.alerts('p1').firstWhere((a) => a.id == 'a1');
+      s.replaceAlerts(['p1'], [openSpo2('a1')], t0 + second);
+      expect(s.alerts('p1').single, same(kept));
+      expect(s.disconnectAlert('p1', devices, t0 + second), isNull);
+      expect(s.replaceAlerts(['p1'], [openSpo2('a1')], t0 + second), isEmpty);
+      s.replaceAlerts(['p1'], [], t0 + 2 * second);
+      expect(s.alerts('p1'), isEmpty);
+      expect(
+        s.tileState('p1', devices, t0 + 2 * second, t0),
+        TileState.waiting,
+      );
+    });
+
+    test("replace a held alert with its condition's newer one, which needs "
+        'its rules', () {
+      final s = WardState();
+      s.apply(alert('a1', value: 85, threshold: 90), t0);
+      s.setRules('p1', [
+        const Threshold(
+          metric: VitalKey.spo2,
+          severity: 'critical',
+          minValue: 90,
+          maxValue: null,
+          windowSeconds: 0,
+        ),
+      ], t0);
+      expect(s.needsRules('p1'), isFalse);
+      // A renotify missed while the feed was down.
+      final added = s.replaceAlerts(['p1'], [openSpo2('a2')], t0 + second);
+      expect(added, {'p1'});
+      expect(s.alerts('p1').single.id, 'a2');
+      expect(s.alerts('p1').single.bounds, isNull);
+      expect(s.needsRules('p1'), isTrue);
+    });
+
+    test("leave patients the ack doesn't cover alone", () {
+      final s = WardState();
+      s.apply(alert('a1', value: 85, threshold: 90), t0);
+      s.replaceAlerts(
+        ['p2'],
+        [openSpo2('b1', patientId: 'p2'), openSpo2('a2')],
+        t0 + second,
+      );
+      expect(s.alerts('p1').single.id, 'a1');
+      expect(s.alerts('p2').single.id, 'b1');
+    });
+
+    test('keep a cleared disconnect while another device is still silent', () {
+      final s = WardState();
+      const both = ['d1', 'd2'];
+      s.apply(status('DISCONNECTED', t0, deviceId: 'd2'), t0 + 6 * second);
+      s.apply(disconnect('d-a', t0), t0 + 6 * second);
+      s.apply(cleared('d-a'), t0 + 20 * second);
+      // The server closed the patient's condition with d1's clear.
+      s.replaceAlerts(['p1'], [], t0 + 30 * second);
+      expect(s.disconnectAlert('p1', both, t0 + 30 * second)?.id, 'd-a');
+    });
+
+    test('keep a disconnect whose clear was missed while another device is '
+        'still silent', () {
+      final s = WardState();
+      const both = ['d1', 'd2'];
+      s.apply(status('DISCONNECTED', t0, deviceId: 'd2'), t0 + 6 * second);
+      s.apply(status('DISCONNECTED', t0), t0 + 6 * second);
+      s.apply(disconnect('d-a', t0), t0 + 6 * second);
+      // The feed was down while d1 came back; the ack lists nothing.
+      s.replaceAlerts(['p1'], [], t0 + 30 * second);
+      final d = s.disconnectAlert('p1', both, t0 + 30 * second)!;
+      expect(d.cleared, isTrue);
+      s.apply(
+        status('ONLINE', t0 + 30 * second, deviceId: 'd2'),
+        t0 + 31 * second,
+      );
+      s.apply(status('ONLINE', t0 + 30 * second), t0 + 31 * second);
+      expect(s.disconnectAlert('p1', both, t0 + 31 * second), isNull);
+    });
+
+    test('reopen a cleared disconnect the ack lists as open', () {
+      final s = WardState();
+      const both = ['d1', 'd2'];
+      s.apply(status('DISCONNECTED', t0, deviceId: 'd2'), t0 + 6 * second);
+      s.apply(disconnect('d-a', t0), t0 + 6 * second);
+      s.apply(cleared('d-a'), t0 + 20 * second);
+      s.replaceAlerts(
+        ['p1'],
+        [
+          openAlert({
+            'alertId': 'd-a',
+            'patientId': 'p1',
+            'metric': 'METRIC_DEVICE_CONNECTION',
+            'severity': 'SEVERITY_WARNING',
+            'value': 6,
+            'threshold': 5,
+          }),
+        ],
+        t0 + 30 * second,
+      );
+      expect(s.disconnectAlert('p1', both, t0 + 30 * second)!.cleared, isFalse);
+      // The server still has it open, so d2's return doesn't end it.
+      s.apply(
+        status('ONLINE', t0 + 30 * second, deviceId: 'd2'),
+        t0 + 31 * second,
+      );
+      expect(s.disconnectAlert('p1', both, t0 + 31 * second)?.id, 'd-a');
+    });
+
+    test("replace a cleared disconnect with the ack's open one", () {
+      final s = WardState();
+      const both = ['d1', 'd2'];
+      s.apply(status('DISCONNECTED', t0, deviceId: 'd2'), t0 + 6 * second);
+      s.apply(disconnect('d-a', t0), t0 + 6 * second);
+      s.apply(cleared('d-a'), t0 + 20 * second);
+      s.replaceAlerts(
+        ['p1'],
+        [
+          openAlert({
+            'alertId': 'd-b',
+            'patientId': 'p1',
+            'metric': 'METRIC_DEVICE_CONNECTION',
+            'severity': 'SEVERITY_WARNING',
+            'value': 300,
+            'threshold': 5,
+          }),
+        ],
+        t0 + 300 * second,
+      );
+      final d = s.disconnectAlert('p1', both, t0 + 300 * second)!;
+      expect(d.id, 'd-b');
+      expect(d.cleared, isFalse);
+      expect(d.silentFor(t0 + 300 * second), 300);
+    });
   });
 
   test('knows which patients the feed has sent anything for', () {

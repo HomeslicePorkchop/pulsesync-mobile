@@ -83,8 +83,11 @@ class PatientCard extends StatelessWidget {
       patient.deviceIds,
       live.now,
     );
+    // After its clear, the seconds would be the device that came back's.
     final silent = disconnect == null
         ? null
+        : disconnect.cleared
+        ? 'Device silent'
         : 'Device silent for ${disconnect.silentFor(live.now)} s';
     final dim = state == TileState.disconnected || state == TileState.stale;
     return Card(

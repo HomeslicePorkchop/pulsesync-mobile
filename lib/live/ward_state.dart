@@ -82,7 +82,8 @@ class ActiveAlert {
   /// 0 for an instant rule; otherwise the window the rule averages over.
   final int windowMs;
 
-  /// When this app received it.
+  /// When this app received it; for one in a subscribe ack, when it was
+  /// raised (never later than the ack).
   final int receivedAt;
 
   /// When the rules engine raised it (hops.detected_at, the workers' clock),
@@ -126,8 +127,24 @@ class DisconnectAlert {
   /// The heartbeat timeout the detector flagged the device after.
   final int timeoutMs;
 
-  /// When this app received it.
+  /// When this app received it; for one in a subscribe ack, when it was
+  /// raised (never later than the ack).
   final int receivedAt;
+
+  /// Null until its AlertCleared; then the devices that were DISCONNECTED
+  /// at the clear, by the last_seen_at of that status. The detector keys
+  /// its alert per patient, so another of the patient's devices going
+  /// silent replaces it, and one device's return clears it while another
+  /// is still silent; it stays on the card while one of these is. A status
+  /// doesn't say whose device it is, so this holds every DISCONNECTED device
+  /// the feed has reported; [WardState.disconnectAlert] picks out the
+  /// patient's.
+  Map<String, int>? get silentAtClear => _silentAtClear;
+  Map<String, int>? _silentAtClear;
+
+  /// Whether it has cleared, though another device may still be silent: its
+  /// seconds silent are then the cleared device's, not that one's.
+  bool get cleared => _silentAtClear != null;
 
   /// Seconds the device has been silent by now, counting on from the alert,
   /// rounded as the notification rounds them.
@@ -175,7 +192,9 @@ class _PatientLive {
   final alerts = <String, ActiveAlert>{};
 
   /// One per patient, as the detector keys it: a renotification, or another
-  /// of the patient's devices going silent, replaces it.
+  /// of the patient's devices going silent, replaces it. Kept after its
+  /// AlertCleared while another device may still be silent (see
+  /// [DisconnectAlert.silentAtClear]).
   DisconnectAlert? disconnect;
 }
 
@@ -218,8 +237,66 @@ class WardState {
         final p = _patients[cleared.patientId];
         if (p == null) break;
         p.alerts.removeWhere((_, a) => a.id == cleared.alertId);
-        if (p.disconnect?.id == cleared.alertId) p.disconnect = null;
+        if (p.disconnect case final d? when d.id == cleared.alertId) {
+          _clearDisconnect(d);
+        }
     }
+  }
+
+  /// Ends a disconnect alert, but for the devices silent now (see
+  /// [DisconnectAlert.silentAtClear]).
+  void _clearDisconnect(DisconnectAlert d) {
+    d._silentAtClear ??= {
+      for (final MapEntry(:key, :value) in _devices.entries)
+        if (value.state == DeviceState.DEVICE_STATE_DISCONNECTED)
+          key: value.lastSeenAt,
+    };
+  }
+
+  /// A subscribe ack's open alerts: the latest alert of each open condition
+  /// of the patients it covers. They replace those patients' alerts, since
+  /// one missed while the feed was down may have closed since, and others
+  /// opened; alerts still open are kept as they are. A disconnect alert the
+  /// ack doesn't list is cleared as its AlertCleared would (see
+  /// [DisconnectAlert.silentAtClear]): the server keys it per patient, so
+  /// one device's return closes it while another may still be silent.
+  /// Patients the ack doesn't cover are left alone. Returns the patients it
+  /// added alerts for.
+  Set<String> replaceAlerts(
+    List<String> patientIds,
+    List<Alert> openAlerts,
+    int now,
+  ) {
+    final covered = patientIds.toSet();
+    final open = [
+      for (final a in openAlerts)
+        if (covered.contains(a.patientId)) a,
+    ];
+    final ids = {for (final a in open) a.alertId};
+    for (final id in covered) {
+      final p = _patients[id];
+      if (p == null) continue;
+      p.alerts.removeWhere((_, a) => !ids.contains(a.id));
+      if (p.disconnect case final d? when !ids.contains(d.id)) {
+        _clearDisconnect(d);
+      }
+    }
+    final added = <String>{};
+    for (final a in open) {
+      final p = _patients[a.patientId];
+      final held =
+          (p?.disconnect?.id == a.alertId && !p!.disconnect!.cleared) ||
+          (p?.alerts.values.any((h) => h.id == a.alertId) ?? false);
+      if (held) continue;
+      // It may have been open a while: count a disconnect's silence from
+      // when it was raised, not from the ack. detected_at is the workers'
+      // clock, as on the dashboard; one ahead of this phone's counts from
+      // the ack.
+      final detectedAt = a.hops.hasDetectedAt() ? _ms(a.hops.detectedAt) : now;
+      _applyAlert(a, now, receivedAt: min(now, detectedAt));
+      added.add(a.patientId);
+    }
+    return added;
   }
 
   /// Keeps the device's status with the latest last_seen_at, and on a tie
@@ -317,7 +394,7 @@ class WardState {
     }
   }
 
-  void _applyAlert(Alert alert, int now) {
+  void _applyAlert(Alert alert, int now, {int? receivedAt}) {
     final severity = _severities[alert.severity];
     if (severity == null) return;
     if (alert.metric == Metric.METRIC_DEVICE_CONNECTION) {
@@ -334,7 +411,7 @@ class WardState {
         timeoutMs: alert.threshold.isFinite && alert.threshold > 0
             ? (min(alert.threshold, staleAfterMs / 1000) * 1000).round()
             : staleAfterMs,
-        receivedAt: now,
+        receivedAt: receivedAt ?? now,
       );
       return;
     }
@@ -372,7 +449,7 @@ class WardState {
       above: alert.value > alert.threshold,
       windowMs: windowMs,
       detectedAt: detectedAt,
-      receivedAt: now,
+      receivedAt: receivedAt ?? now,
       lastBreachAt: now,
     );
   }
@@ -451,12 +528,24 @@ class WardState {
   /// the silent one (the alert doesn't say which device it is), a sibling's
   /// frames can hide it. That's likely after a cold start or a long
   /// reconnect, when this app missed the device's last frames.
+  ///
+  /// After its AlertCleared, it shows only while one of the patient's
+  /// devices is still in the silence it was DISCONNECTED in at the clear.
   DisconnectAlert? disconnectAlert(
     String patientId,
     List<String> deviceIds,
     int now,
   ) {
     final d = _patients[patientId]?.disconnect;
+    if (d?.silentAtClear case final silent?) {
+      final stillSilent = deviceIds.any((id) {
+        final x = _devices[id];
+        return x != null &&
+            x.state == DeviceState.DEVICE_STATE_DISCONNECTED &&
+            silent[id] == x.lastSeenAt;
+      });
+      return stillSilent ? d : null;
+    }
     final since = d?.silentSince;
     if (d == null || since == null) return d;
     final devices = [for (final id in deviceIds) ?_devices[id]];
