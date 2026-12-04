@@ -73,7 +73,12 @@ LiveData status(String state, int lastSeenAt, {String deviceId = 'd1'}) =>
 
 /// The detector's disconnect alert for a device whose last frame was
 /// ingested at silentSince.
-LiveData disconnect(String id, int silentSince, {double value = 6}) => event({
+LiveData disconnect(
+  String id,
+  int silentSince, {
+  double value = 6,
+  int? detectedAt,
+}) => event({
   'alert': {
     'alertId': id,
     'patientId': 'p1',
@@ -81,7 +86,10 @@ LiveData disconnect(String id, int silentSince, {double value = 6}) => event({
     'severity': 'SEVERITY_WARNING',
     'value': value,
     'threshold': 5,
-    'hops': {'ingestedAt': iso(silentSince)},
+    'hops': {
+      'ingestedAt': iso(silentSince),
+      'detectedAt': ?(detectedAt == null ? null : iso(detectedAt)),
+    },
   },
 });
 
@@ -482,6 +490,111 @@ void main() {
       final d = s.disconnectAlert('p1', devices, t0 + 306 * second)!;
       expect(d.id, 'd-b');
       expect(d.silentFor(t0 + 306 * second), 306);
+    });
+
+    test('a late older one, re-sent with its clear, leaves the newer one', () {
+      final s = WardState();
+      s.apply(status('DISCONNECTED', t0), t0 + 6 * second);
+      s.apply(
+        disconnect('d-b', t0, value: 306, detectedAt: t0 + 306 * second),
+        t0 + 306 * second,
+      );
+      // d-a, raised 5 min earlier, lands late; the API sends its clear
+      // again after it.
+      s.apply(
+        disconnect('d-a', t0, detectedAt: t0 + 6 * second),
+        t0 + 307 * second,
+      );
+      s.apply(cleared('d-a'), t0 + 307 * second);
+      final d = s.disconnectAlert('p1', devices, t0 + 307 * second)!;
+      expect(d.id, 'd-b');
+      expect(d.cleared, isFalse);
+      expect(d.silentFor(t0 + 307 * second), 307);
+    });
+
+    test('a newer one, one detected at the same time, or one without a '
+        'detection time on either side replaces it', () {
+      final s = WardState();
+      s.apply(disconnect('d-a', t0, detectedAt: t0 + 6 * second), t0);
+      s.apply(disconnect('d-b', t0, detectedAt: t0 + 6 * second), t0);
+      expect(
+        s.disconnectAlert('p1', devices, t0)?.id,
+        'd-b',
+        reason: 'detected at the same time',
+      );
+      s.apply(disconnect('d-c', t0, detectedAt: t0 + 306 * second), t0);
+      expect(
+        s.disconnectAlert('p1', devices, t0)?.id,
+        'd-c',
+        reason: 'detected later',
+      );
+      s.apply(disconnect('d-d', t0), t0);
+      expect(
+        s.disconnectAlert('p1', devices, t0)?.id,
+        'd-d',
+        reason: 'no detection time on the new one',
+      );
+      s.apply(disconnect('d-e', t0, detectedAt: t0), t0);
+      expect(
+        s.disconnectAlert('p1', devices, t0)?.id,
+        'd-e',
+        reason: 'no detection time on the one held',
+      );
+    });
+
+    test('an older one still open replaces a newer one that has cleared', () {
+      final s = WardState();
+      const both = ['d1', 'd2'];
+      // d2's alert, detected after d1's (whose produce is held up).
+      s.apply(status('DISCONNECTED', t0, deviceId: 'd2'), t0 + 16 * second);
+      s.apply(
+        disconnect('d-b', t0, detectedAt: t0 + 16 * second),
+        t0 + 16 * second,
+      );
+      // d2 comes back before d1's alert or status arrives.
+      s.apply(
+        status('ONLINE', t0 + 19 * second, deviceId: 'd2'),
+        t0 + 20 * second,
+      );
+      s.apply(cleared('d-b'), t0 + 20 * second);
+      s.apply(
+        disconnect('d-a', t0, detectedAt: t0 + 6 * second),
+        t0 + 21 * second,
+      );
+      s.apply(status('DISCONNECTED', t0), t0 + 21 * second);
+      final d = s.disconnectAlert('p1', both, t0 + 21 * second)!;
+      expect(d.id, 'd-a');
+      expect(d.cleared, isFalse);
+    });
+
+    test('a late older one and its clear, after the newer one cleared, show '
+        'only while a device is still silent', () {
+      final s = WardState();
+      const both = ['d1', 'd2'];
+      s.apply(status('DISCONNECTED', t0), t0 + 6 * second);
+      s.apply(
+        disconnect('d-b', t0, value: 306, detectedAt: t0 + 306 * second),
+        t0 + 306 * second,
+      );
+      s.apply(
+        status('DISCONNECTED', t0 + 290 * second, deviceId: 'd2'),
+        t0 + 300 * second,
+      );
+      // d1 comes back while d2 is silent.
+      s.apply(status('ONLINE', t0 + 309 * second), t0 + 310 * second);
+      s.apply(cleared('d-b'), t0 + 310 * second);
+      // d1's earlier alert lands late, and the API sends its clear after it.
+      s.apply(
+        disconnect('d-a', t0, detectedAt: t0 + 6 * second),
+        t0 + 311 * second,
+      );
+      s.apply(cleared('d-a'), t0 + 311 * second);
+      expect(s.disconnectAlert('p1', both, t0 + 311 * second)!.cleared, isTrue);
+      s.apply(
+        status('ONLINE', t0 + 320 * second, deviceId: 'd2'),
+        t0 + 321 * second,
+      );
+      expect(s.disconnectAlert('p1', both, t0 + 321 * second), isNull);
     });
 
     test('goes away on its AlertCleared, not on an earlier one', () {
@@ -1024,6 +1137,41 @@ void main() {
         t0 + 31 * second,
       );
       expect(s.disconnectAlert('p1', both, t0 + 31 * second)?.id, 'd-a');
+    });
+
+    test('replace a cleared disconnect with an older open one', () {
+      final s = WardState();
+      const both = ['d1', 'd2'];
+      s.apply(status('DISCONNECTED', t0, deviceId: 'd2'), t0 + 20 * second);
+      s.apply(
+        disconnect('d-b', t0, detectedAt: t0 + 20 * second),
+        t0 + 20 * second,
+      );
+      // d2 comes back.
+      s.apply(
+        status('ONLINE', t0 + 29 * second, deviceId: 'd2'),
+        t0 + 30 * second,
+      );
+      s.apply(cleared('d-b'), t0 + 30 * second);
+      // d1's alert, detected before d2's, missed while the feed was down.
+      s.replaceAlerts(
+        ['p1'],
+        [
+          openAlert({
+            'alertId': 'd-a',
+            'patientId': 'p1',
+            'metric': 'METRIC_DEVICE_CONNECTION',
+            'severity': 'SEVERITY_WARNING',
+            'value': 6,
+            'threshold': 5,
+            'hops': {'detectedAt': iso(t0 + 6 * second)},
+          }),
+        ],
+        t0 + 60 * second,
+      );
+      final d = s.disconnectAlert('p1', both, t0 + 60 * second)!;
+      expect(d.id, 'd-a');
+      expect(d.cleared, isFalse);
     });
 
     test("replace a cleared disconnect with the ack's open one", () {

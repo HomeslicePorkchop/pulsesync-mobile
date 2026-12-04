@@ -109,6 +109,7 @@ class DisconnectAlert {
     required this.silentSeconds,
     required this.silentSince,
     required this.timeoutMs,
+    required this.detectedAt,
     required this.receivedAt,
   });
 
@@ -126,6 +127,10 @@ class DisconnectAlert {
 
   /// The heartbeat timeout the detector flagged the device after.
   final int timeoutMs;
+
+  /// When the detector raised it (hops.detected_at, the workers' clock), or
+  /// null if the alert doesn't say.
+  final int? detectedAt;
 
   /// When this app received it; for one in a subscribe ack, when it was
   /// raised (never later than the ack).
@@ -397,8 +402,24 @@ class WardState {
   void _applyAlert(Alert alert, int now, {int? receivedAt}) {
     final severity = _severities[alert.severity];
     if (severity == null) return;
+    final detectedAt = alert.hops.hasDetectedAt()
+        ? _ms(alert.hops.detectedAt)
+        : null;
     if (alert.metric == Metric.METRIC_DEVICE_CONNECTION) {
-      _patient(alert.patientId).disconnect = DisconnectAlert(
+      final p = _patient(alert.patientId);
+      // A renotification, or another device's silence, replaces it; a late
+      // older alert doesn't, as for the vital-sign conditions below, unless
+      // the one held has cleared: an older alert still open may be about
+      // another device, still silent. detected_at is the clock of whichever
+      // worker swept the device, so two devices' alerts raised closer
+      // together than the workers' clocks drift can be ordered wrongly; the
+      // newer one is then skipped until it renotifies.
+      final held = p.disconnect;
+      final current = held == null || held.cleared ? null : held.detectedAt;
+      if (detectedAt != null && current != null && detectedAt < current) {
+        return;
+      }
+      p.disconnect = DisconnectAlert(
         id: alert.alertId,
         severity: severity,
         // A value from a bad event mustn't break the card's arithmetic.
@@ -411,6 +432,7 @@ class WardState {
         timeoutMs: alert.threshold.isFinite && alert.threshold > 0
             ? (min(alert.threshold, staleAfterMs / 1000) * 1000).round()
             : staleAfterMs,
+        detectedAt: detectedAt,
         receivedAt: receivedAt ?? now,
       );
       return;
@@ -434,9 +456,6 @@ class WardState {
     // 5 min they are. If not, a newer alert can be skipped, and it ends on
     // alertClearAfterMs rather than its clear.
     final key = '${metric.name}:$severity:$windowMs';
-    final detectedAt = alert.hops.hasDetectedAt()
-        ? _ms(alert.hops.detectedAt)
-        : null;
     final current = p.alerts[key]?.detectedAt;
     if (detectedAt != null && current != null && detectedAt < current) return;
     p.alerts[key] = ActiveAlert(
