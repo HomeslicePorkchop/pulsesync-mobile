@@ -844,6 +844,34 @@ void main() {
         () => liveUrl(Uri.parse('http://api.example.org')),
         throwsArgumentError,
       );
+      expect(
+        () => liveUrl(Uri.parse('http://api.example.org'), debugBuild: true),
+        throwsArgumentError,
+      );
     },
   );
+
+  test('liveUrl maps https to wss', () {
+    expect(
+      liveUrl(Uri.parse('https://api.example.org/base')).toString(),
+      'wss://api.example.org/base/v1/live',
+    );
+  });
+
+  test(
+    'liveUrl gives ws:// for http to the emulator host in a debug build',
+    () {
+      expect(
+        liveUrl(Uri.parse('http://10.0.2.2:8000'), debugBuild: true).toString(),
+        'ws://10.0.2.2:8000/v1/live',
+      );
+    },
+  );
+
+  test('liveUrl refuses http to the emulator host outside debug builds', () {
+    expect(
+      () => liveUrl(Uri.parse('http://10.0.2.2:8000'), debugBuild: false),
+      throwsArgumentError,
+    );
+  });
 }
