@@ -19,11 +19,19 @@ Android first. Staff sign in with their Firebase email and password, as on the d
 
 ## Running
 
-The API's base URL (through Kong) is set at build time and must use https:
+The API's base URL (through Kong) is set at build time and must use https (one debug-only exception is below):
 
 ```sh
 flutter run --dart-define=API_BASE_URL=https://api.example.com
 ```
+
+To run against the local compose stack from the Android emulator, point it at Kong on the host, which the emulator reaches at `10.0.2.2`:
+
+```sh
+flutter run --debug --dart-define=API_BASE_URL=http://10.0.2.2:8000
+```
+
+This is debug-only and emulator-only. Debug builds accept http for `10.0.2.2` and no other host; release and profile builds refuse every http URL. That rule is enforced in Dart (`AppConfig.allowsHttp` in `lib/config.dart`, used by the API config and the live feed), because the app's own traffic goes through `dart:io`, which ignores Android's network security config. The debug-only network security config in `android/app/src/debug` only lets Android's native networking (such as the Firebase SDKs) reach `10.0.2.2` too. Don't run such a build on a physical device: there `10.0.2.2` is an ordinary private address that any machine on the network could hold, and the app would send it your ID token in the clear.
 
 A user can only register for alerts if they're in the backend's `staff` table; otherwise the app says the account isn't on the staff list.
 

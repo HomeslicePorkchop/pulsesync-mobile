@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Debug builds only: lets Android's native networking (such as the
+     Firebase SDKs) reach the local compose stack at the host's emulator
+     address over plain http (#30). Release and profile builds don't include
+     this source set.
+
+     This is not what keeps the app's API and live-feed traffic on https:
+     that goes through dart:io, which ignores this config. The real check is
+     AppConfig.allowsHttp in lib/config.dart. -->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">10.0.2.2</domain>
+    </domain-config>
+</network-security-config>

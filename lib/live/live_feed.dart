@@ -6,6 +6,8 @@ import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
+import '../config.dart';
+
 /// Ported from pulsesync-dashboard's src/live/LiveFeed.ts; keep the two in
 /// step, so the app and the dashboard behave the same. Deliberate
 /// differences for a phone: the socket pings the server (see
@@ -552,13 +554,16 @@ class IgnoredMessage extends LiveMessage {
 
 /// The live feed's URL for an API base URL: same host, wss://. The feed
 /// sends ID tokens, so it refuses anything but https here too, not only in
-/// the app's config.
-Uri liveUrl(Uri apiBaseUrl) {
-  if (apiBaseUrl.scheme != 'https') {
+/// the app's config. The one exception is [AppConfig.allowsHttp]'s: http to
+/// the emulator host in a debug build, which gets ws://. [debugBuild] is
+/// only a parameter for tests.
+Uri liveUrl(Uri apiBaseUrl, {bool debugBuild = kDebugMode}) {
+  final http = AppConfig.allowsHttp(apiBaseUrl, debugBuild: debugBuild);
+  if (apiBaseUrl.scheme != 'https' && !http) {
     throw ArgumentError.value(apiBaseUrl.scheme, 'apiBaseUrl', 'must be https');
   }
   return apiBaseUrl.replace(
-    scheme: 'wss',
+    scheme: http ? 'ws' : 'wss',
     pathSegments: [
       ...apiBaseUrl.pathSegments.where((s) => s.isNotEmpty),
       'v1',
