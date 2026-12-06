@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
 import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 
@@ -36,7 +37,7 @@ class LocalNotificationsDisplay implements AlertDisplay {
         android: AndroidInitializationSettings('@mipmap/ic_launcher'),
       ),
       onDidReceiveNotificationResponse: (response) {
-        final id = response.payload;
+        final id = _alertIdOf(response);
         if (id != null && onTap != null) onTap(id);
       },
     );
@@ -52,35 +53,87 @@ class LocalNotificationsDisplay implements AlertDisplay {
   Future<String?> launchingAlertId() async {
     final details = await _plugin.getNotificationAppLaunchDetails();
     if (details?.didNotificationLaunchApp != true) return null;
-    return details?.notificationResponse?.payload;
+    return _alertIdOf(details?.notificationResponse);
+  }
+
+  /// The tapped alert's ID; null for the group summary, which has none.
+  static String? _alertIdOf(NotificationResponse? response) {
+    final id = response?.payload;
+    return id == null || id.isEmpty ? null : id;
   }
 
   @override
   Future<void> cancelAll() => _plugin.cancelAll();
 
   @override
-  Future<void> show(Alert alert) => _plugin.show(
-    id: notificationId(alert.alertId),
-    title: alertTitle(alert),
-    body: alertBody(alert),
-    payload: alert.alertId,
-    notificationDetails: NotificationDetails(
-      android: AndroidNotificationDetails(
-        criticalAlertsChannel.id,
-        criticalAlertsChannel.name,
-        channelDescription: criticalAlertsChannel.description,
-        importance: Importance.max,
-        priority: Priority.max,
-        category: AndroidNotificationCategory.alarm,
-        // Private: a secure lock screen shows only that there's an alert.
-        // Pushes carry no patient or reading today (pulsesync-backend#42),
-        // but the text will once the app fetches the details (#39).
-        visibility: NotificationVisibility.private,
-        when: alert.hops.receivedAt.toDateTime().millisecondsSinceEpoch,
+  Future<void> show(Alert alert) async {
+    await _plugin.show(
+      id: notificationId(alert.alertId),
+      title: alertTitle(alert),
+      body: alertBody(alert),
+      payload: alert.alertId,
+      notificationDetails: NotificationDetails(
+        android: _androidDetails(
+          category: AndroidNotificationCategory.alarm,
+          when: alert.hops.receivedAt.toDateTime().millisecondsSinceEpoch,
+        ),
       ),
-    ),
+    );
+    // Reposting the summary each time is harmless: it's silent. It only
+    // groups the alerts, so a failure to post it mustn't fail an alert
+    // that's already showing.
+    try {
+      await _plugin.show(
+        id: groupSummaryId,
+        title: criticalAlertsChannel.name,
+        notificationDetails: NotificationDetails(
+          android: _androidDetails(setAsGroupSummary: true),
+        ),
+      );
+    } catch (e) {
+      debugPrint('alert group summary failed: ${e.runtimeType}');
+    }
+  }
+
+  /// Every alert goes in one explicit group, with a summary, set to alert on
+  /// its children. Left ungrouped, Android 16 groups them itself under a
+  /// summary of its own and mutes each one after the first (#32).
+  static AndroidNotificationDetails _androidDetails({
+    bool setAsGroupSummary = false,
+    AndroidNotificationCategory? category,
+    int? when,
+  }) => AndroidNotificationDetails(
+    criticalAlertsChannel.id,
+    criticalAlertsChannel.name,
+    channelDescription: criticalAlertsChannel.description,
+    importance: Importance.max,
+    priority: Priority.max,
+    category: category,
+    // A summary that cancelled itself on a tap would take every alert in
+    // the group with it.
+    autoCancel: !setAsGroupSummary,
+    // Silent as well, so the summary never sounds even where the group
+    // alert behaviour isn't honoured.
+    silent: setAsGroupSummary,
+    groupKey: alertsGroupKey,
+    setAsGroupSummary: setAsGroupSummary,
+    groupAlertBehavior: GroupAlertBehavior.children,
+    // Private: a secure lock screen shows only that there's an alert.
+    // Pushes carry no patient or reading today (pulsesync-backend#42),
+    // but the text will once the app fetches the details (#39). The plugin
+    // can't set a generic public version, so this relies on Android's own
+    // redaction: revisit it in #39 before patient details go in the text.
+    visibility: NotificationVisibility.private,
+    when: when,
   );
 }
+
+/// The group every alert notification belongs to.
+const alertsGroupKey = 'com.pulsesync.pulsesync_mobile.ALERTS';
+
+/// The group summary's notification ID. [notificationId] is never negative,
+/// so no alert can take it.
+const groupSummaryId = -1;
 
 /// A stable notification ID for an alert ID (FNV-1a, 31 bits), so a repeat
 /// delivery replaces the notification rather than adding one.
