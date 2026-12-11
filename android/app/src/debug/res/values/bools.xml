@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Debug builds allow screenshots and screen recording, for recording
+         demos with simulated patients. Never point a debug build at real
+         patient data. -->
+    <bool name="flag_secure">false</bool>
+</resources>

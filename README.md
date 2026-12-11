@@ -22,8 +22,10 @@ Android first. Staff sign in with their Firebase email and password, as on the d
 The API's base URL (through Kong) is set at build time and must use https (one debug-only exception is below):
 
 ```sh
-flutter run --dart-define=API_BASE_URL=https://api.example.com
+flutter run --profile --dart-define=API_BASE_URL=https://api.example.com
 ```
+
+Use `--profile` (or a release build) against any backend that may hold real patients. A plain `flutter run` is a debug build, which allows screenshots and screen recording (see [Release builds](#release-builds)), so keep debug builds to backends with simulated patients only, such as the local stack or the demo deployment.
 
 To run against the local compose stack from the Android emulator, point it at Kong on the host, which the emulator reaches at `10.0.2.2`:
 
@@ -60,7 +62,7 @@ keytool -genkeypair -v -keystore ~/keys/pulsesync-release.jks -alias upload \
 
 `cd android && ./gradlew :app:signingReport` prints the SHA-1 of the debug and release keys, which the API key restriction below needs.
 
-The whole app is `FLAG_SECURE` (`MainActivity.kt`): its screens show patient data, so Android blocks screenshots and screen recordings and blanks the recent-apps preview.
+Release and profile builds are `FLAG_SECURE` throughout (`MainActivity.kt`): their screens show patient data, so Android blocks screenshots and screen recordings and blanks the recent-apps preview. Debug builds leave it off (`R.bool.flag_secure`, overridden in `android/app/src/debug/res/values/bools.xml`) so demos can be recorded with scrcpy or the phone's screen recorder. Only use a debug build with simulated patients.
 
 ## Before distribution
 
