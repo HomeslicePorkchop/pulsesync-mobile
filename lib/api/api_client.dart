@@ -79,10 +79,52 @@ class PulseSyncApi {
       Ward.fromJson(w),
   ];
 
-  Future<List<Patient>> patients() async => [
-    for (final p in _list(await _json('GET', ['v1', 'patients']), 'patients'))
-      Patient.fromJson(p),
-  ];
+  /// Every patient, or only those in [ward], following the API's pages (at
+  /// most 1,000 each, #36).
+  Future<List<Patient>> patients({String? ward}) async {
+    final patients = <Patient>[];
+    String? after;
+    for (var page = 0; page < _maxPatientPages; page++) {
+      // Each page repeats the first page's filter, as the API requires.
+      final query = {'ward': ?ward, 'after': ?after};
+      final json = await _json('GET', [
+        'v1',
+        'patients',
+      ], query: query.isEmpty ? null : query);
+      for (final p in _list(json, 'patients')) {
+        patients.add(Patient.fromJson(p));
+      }
+      // _list has checked it's a map. `next` is required: a reply without it
+      // must not pass for the last page, or the list is cut short (#36).
+      final reply = json as Map<String, dynamic>;
+      if (!reply.containsKey('next')) throw _badReply();
+      final next = reply['next'];
+      if (next == null) return patients;
+      // A cursor that doesn't move would page forever. Longer loops end at
+      // the page cap below.
+      if (next is! String || next.isEmpty || next == after) throw _badReply();
+      after = next;
+    }
+    throw ApiException(
+      200,
+      null,
+      'the API sent more than $_maxPatientPages pages of patients',
+    );
+  }
+
+  /// A safety bound only (a million patients at 1,000 a page), so a server
+  /// that keeps inventing cursors can't keep the app paging forever.
+  static const _maxPatientPages = 1000;
+
+  /// One patient.
+  Future<Patient> patient(String id) async {
+    final json = await _json('GET', ['v1', 'patients', id]);
+    if (json is! Map<String, dynamic>) throw _badReply();
+    return Patient.fromJson(json);
+  }
+
+  static ApiException _badReply() =>
+      ApiException(200, null, 'the API sent a bad reply');
 
   /// The alert rules in force for a patient.
   Future<List<Threshold>> thresholds(String patientId) async => [

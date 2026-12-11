@@ -4,9 +4,14 @@ import '../api/api_client.dart';
 import '../api/models.dart';
 import '../live/live_feed.dart';
 import '../live/live_ward.dart';
+import '../natural_order.dart';
 import '../widgets/patient_card.dart';
 import 'follows_screen.dart';
 import 'patient_screen.dart';
+
+/// Directly followed patients outside any followed ward that are fetched one
+/// by one; past this, one full (paged) patient list is cheaper.
+const maxSingleFetches = 20;
 
 /// The patients the user follows, directly or through their wards, each as
 /// a live card.
@@ -79,17 +84,10 @@ class _PatientsScreenState extends State<PatientsScreen> {
   Future<void> _load({bool resend = true}) async {
     final id = ++_loadId;
     try {
-      final (follows, all) = await (
-        widget.api.follows(),
-        widget.api.patients(),
-      ).wait;
-      final wards = follows.wards.toSet();
-      final ids = follows.patientIds.toSet();
-      final patients = [
-        for (final p in all)
-          if (ids.contains(p.id) || (p.ward != null && wards.contains(p.ward)))
-            p,
-      ]..sort((a, b) => a.name.compareTo(b.name));
+      final follows = await widget.api.follows();
+      if (!mounted || id != _loadId) return;
+      final patients = await _followedPatients(follows, id);
+      if (patients == null) return;
       // By ward, plus patients followed directly, within the feed's limits.
       final (:subscription, :dropped) = fitSubscription(
         follows.wards,
@@ -118,6 +116,52 @@ class _PatientsScreenState extends State<PatientsScreen> {
       } else {
         setState(() => _error = e);
       }
+    }
+  }
+
+  /// Only the followed patients, by name: each followed ward's, then those
+  /// followed directly outside those wards (#36). Fetching just these keeps a
+  /// large deployment from costing a full patient list on every resume.
+  /// Null if load [loadId] was overtaken meanwhile.
+  Future<List<Patient>?> _followedPatients(Follows follows, int loadId) async {
+    // Future.wait rethrows the first error as it is, so a 403 still reads as
+    // "not on the staff list".
+    final byWard = await Future.wait([
+      for (final ward in follows.wards) widget.api.patients(ward: ward),
+    ]);
+    // A newer load, or a closed screen, needn't spend more requests on this.
+    if (!mounted || loadId != _loadId) return null;
+    final found = {
+      for (final patients in byWard)
+        for (final p in patients) p.id: p,
+    };
+    final missing = follows.patientIds.where((id) => !found.containsKey(id));
+    if (missing.length > maxSingleFetches) {
+      // One paged list instead: fewer requests than this many single fetches
+      // while the deployment has under about 20,000 patients (20 pages).
+      final ids = missing.toSet();
+      for (final p in await widget.api.patients()) {
+        if (ids.contains(p.id)) found[p.id] = p;
+      }
+    } else {
+      for (final p in await Future.wait(missing.map(_patientIfExists))) {
+        if (p != null) found[p.id] = p;
+      }
+    }
+    return found.values.toList()
+      ..sort((a, b) => compareNatural(a.name, b.name));
+  }
+
+  /// A followed patient, or null if it's gone (as the full list would omit).
+  Future<Patient?> _patientIfExists(String id) async {
+    try {
+      return await widget.api.patient(id);
+    } on ApiException catch (e) {
+      // Only the API's own "no such patient". Any other 404, such as Kong's
+      // for a missing route, must fail the load rather than quietly drop
+      // every directly followed patient.
+      if (e.status == 404 && e.code == 'not_found') return null;
+      rethrow;
     }
   }
 
