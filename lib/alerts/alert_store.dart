@@ -2,7 +2,18 @@ import 'package:path/path.dart' as p;
 import 'package:pulsesync_schemas/pulsesync_schemas.dart';
 import 'package:sqflite/sqflite.dart';
 
+import 'alert_text.dart';
 import 'receipt_reporter.dart';
+
+/// Disconnects arriving within this of the previous one count as one burst,
+/// and update the shared disconnect notification without sounding again
+/// (#38). A disconnect after a quiet spell sounds, even if the notification
+/// was never dismissed.
+const disconnectBurstWindow = Duration(seconds: 60);
+
+/// However long a burst (or a steady trickle) of disconnects goes on, one
+/// sounds again once none has sounded for this long (#38).
+const disconnectResoundAfter = Duration(minutes: 5);
 
 /// How a push reached the app: straight into the running app, or through
 /// FCM's background handler, whose time includes starting the Dart isolate
@@ -43,7 +54,7 @@ class AlertStore implements ReceiptQueue {
     final db = await f.openDatabase(
       at,
       options: OpenDatabaseOptions(
-        version: 1,
+        version: 2,
         // The app and the background handler share one native connection.
         // Debug builds would otherwise roll back the other isolate's insert
         // in progress when this one opens.
@@ -71,20 +82,35 @@ class AlertStore implements ReceiptQueue {
           await db.execute(
             'CREATE INDEX alerts_by_age ON alerts (received_at)',
           );
+          await _createDisconnectSounds(db);
+        },
+        // Version 2 (#38): when each user's last disconnect alert sounded.
+        onUpgrade: (db, from, _) async {
+          if (from < 2) await _createDisconnectSounds(db);
         },
       ),
     );
     return AlertStore._(db);
   }
 
+  static Future<void> _createDisconnectSounds(Database db) => db.execute('''
+    CREATE TABLE disconnect_sounds (
+      user_id TEXT PRIMARY KEY,
+      sounded_at INTEGER NOT NULL
+    )''');
+
   /// Drops alerts received more than [alertRetention] ago, by the phone's
   /// clock. The app calls it at start; the background handler doesn't, to
   /// keep work off the path to showing an alert.
-  Future<void> prune({DateTime Function() now = DateTime.now}) => _db.delete(
-    'alerts',
-    where: 'received_at < ?',
-    whereArgs: [now().subtract(alertRetention).microsecondsSinceEpoch],
-  );
+  Future<void> prune({DateTime Function() now = DateTime.now}) async {
+    final cutoff = now().subtract(alertRetention).microsecondsSinceEpoch;
+    await _db.delete('alerts', where: 'received_at < ?', whereArgs: [cutoff]);
+    await _db.delete(
+      'disconnect_sounds',
+      where: 'sounded_at < ?',
+      whereArgs: [cutoff],
+    );
+  }
 
   /// Saves alert for userId, whose hops.received_at must be set, and reports
   /// whether it was new. FCM can deliver a message twice; the first arrival
@@ -116,6 +142,71 @@ class AlertStore implements ReceiptQueue {
     where: 'user_id = ? AND alert_id = ?',
     whereArgs: [userId, alertId],
   );
+
+  /// Whether userId received a disconnect alert, other than [alert] itself,
+  /// in the [window] before [alert] arrived: that is, whether [alert] is
+  /// part of a burst (#38). Reads at most [limit] of the newest alerts in the
+  /// window (alerts are stored whole, so their metric isn't a column); in a
+  /// burst of disconnects the newest is one. Past the limit it answers false,
+  /// so the alert sounds rather than risk silencing it.
+  Future<bool> disconnectShortlyBefore(
+    String userId,
+    Alert alert, {
+    Duration window = disconnectBurstWindow,
+    int limit = 50,
+  }) async {
+    final at = alert.hops.receivedAt.toDateTime().microsecondsSinceEpoch;
+    final rows = await _db.query(
+      'alerts',
+      columns: ['alert'],
+      // +user_id: the unary + keeps SQLite from matching user_id on the
+      // alerts_by_state index, which would read every alert the user has
+      // kept and sort them. Without it, the received_at range is scanned on
+      // alerts_by_age instead: only the window's alerts.
+      where:
+          '+user_id = ? AND alert_id != ? AND received_at <= ? '
+          'AND received_at >= ?',
+      whereArgs: [userId, alert.alertId, at, at - window.inMicroseconds],
+      orderBy: 'received_at DESC',
+      limit: limit,
+    );
+    return rows.any(
+      (r) => isDisconnect(Alert.fromBuffer(r['alert']! as List<int>)),
+    );
+  }
+
+  /// When userId's last disconnect alert sounded, if one has (#38).
+  Future<DateTime?> lastDisconnectSound(String userId) async {
+    final rows = await _db.query(
+      'disconnect_sounds',
+      columns: ['sounded_at'],
+      where: 'user_id = ?',
+      whereArgs: [userId],
+    );
+    return rows.isEmpty
+        ? null
+        : DateTime.fromMicrosecondsSinceEpoch(
+            rows.single['sounded_at']! as int,
+            isUtc: true,
+          );
+  }
+
+  /// Records that a disconnect alert for userId sounded at [at]. Keeps the
+  /// later time, so one recorded out of order never moves it back, unless
+  /// the stored time is more than [disconnectResoundAfter] after [at]: that
+  /// one was recorded while the phone's clock was ahead, and keeping it would
+  /// hold on to a time that never comes. (INSERT OR REPLACE rather than an
+  /// upsert, which older Android SQLite lacks.)
+  Future<void> recordDisconnectSound(String userId, DateTime at) {
+    final t = at.microsecondsSinceEpoch;
+    return _db.rawInsert(
+      'INSERT OR REPLACE INTO disconnect_sounds (user_id, sounded_at) '
+      'SELECT ?, CASE WHEN prev > ? THEN ? ELSE max(?, prev) END '
+      'FROM (SELECT coalesce((SELECT sounded_at FROM disconnect_sounds '
+      'WHERE user_id = ?), 0) AS prev)',
+      [userId, t + disconnectResoundAfter.inMicroseconds, t, t, userId],
+    );
+  }
 
   /// userId's most recently received alerts, newest first.
   Future<List<Alert>> recent(String userId, {int limit = 100}) async {
