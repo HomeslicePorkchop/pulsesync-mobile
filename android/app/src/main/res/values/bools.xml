@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Whether MainActivity sets FLAG_SECURE. Debug builds override it with
+         false (src/debug), so the demo can be recorded; profile and release
+         builds use this value. -->
+    <bool name="flag_secure">true</bool>
+</resources>
