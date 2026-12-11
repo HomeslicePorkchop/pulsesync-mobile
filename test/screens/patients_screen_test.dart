@@ -34,7 +34,18 @@ class Backend {
   final sockets = <TestSocket>[];
   var followsGets = 0;
   var historyGets = 0;
+
+  /// Each GET /v1/patients's ward filter (null for the full list), and each
+  /// single patient asked for (#36).
+  final listGets = <String?>[];
+  final singleGets = <String>[];
   bool failLoads = false;
+
+  /// Replaces the reply to every GET /v1/patients list request, if set.
+  http.Response? listReply;
+
+  /// Replaces the reply to GET /v1/patients/{id} for these IDs.
+  final singleReplies = <String, http.Response>{};
 
   /// Answers history requests for ranges it holds, until completed.
   final historyGates = <String, Completer<void>>{};
@@ -81,7 +92,29 @@ class Backend {
         }
         body = follows;
       } else if (path == '/v1/patients') {
-        body = {'patients': patients};
+        final ward = r.url.queryParameters['ward'];
+        listGets.add(ward);
+        if (listReply != null) return listReply!;
+        body = {
+          'patients': [
+            for (final p in patients)
+              if (ward == null || p['ward'] == ward) p,
+          ],
+          'next': null,
+        };
+      } else if (r.url.pathSegments.length == 3 &&
+          path.startsWith('/v1/patients/')) {
+        final id = r.url.pathSegments.last;
+        singleGets.add(id);
+        if (singleReplies[id] case final reply?) return reply;
+        final match = patients.where((p) => p['id'] == id);
+        if (match.isEmpty) {
+          return http.Response(
+            jsonEncode({'error': 'not_found', 'message': 'no such patient'}),
+            404,
+          );
+        }
+        body = match.single;
       } else if (path == '/v1/wards') {
         body = {'wards': wards};
       } else if (path.endsWith('/telemetry')) {
@@ -144,11 +177,220 @@ Future<void> pumpScreen(WidgetTester tester, Backend b) async {
       home: PatientsScreen(api: b.api, createFeed: b.createFeed),
     ),
   );
-  await tester.pump();
-  await tester.pump();
+  // Follows, then the followed wards and patients, each a round trip.
+  for (var i = 0; i < 4; i++) {
+    await tester.pump();
+  }
 }
 
 void main() {
+  group('loads only the followed patients (#36)', () {
+    testWidgets('a followed ward by its filter, never the full list', (
+      tester,
+    ) async {
+      final b = Backend()
+        ..follows = {
+          'patient_ids': [],
+          'wards': ['ICU'],
+        };
+      await pumpScreen(tester, b);
+
+      expect(b.listGets, ['ICU']);
+      expect(b.singleGets, isEmpty);
+      expect(find.text('Al'), findsOneWidget);
+      expect(find.text('Bea'), findsOneWidget);
+      expect(find.text('Cy'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a patient outside the followed wards on its own', (
+      tester,
+    ) async {
+      final b = Backend()
+        ..follows = {
+          'patient_ids': ['p1', 'p3'],
+          'wards': ['ICU'],
+        };
+      await pumpScreen(tester, b);
+
+      // p1 came with ICU; only p3 is fetched on its own.
+      expect(b.listGets, ['ICU']);
+      expect(b.singleGets, ['p3']);
+      expect(find.text('Cy'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a followed patient that is gone is left out', (tester) async {
+      final b = Backend()
+        ..follows = {
+          'patient_ids': ['p3', 'gone'],
+          'wards': [],
+        };
+      await pumpScreen(tester, b);
+
+      expect(b.singleGets, unorderedEquals(['p3', 'gone']));
+      expect(find.text('Cy'), findsOneWidget);
+      expect(find.textContaining("Couldn't load"), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('many patients outside the wards take one full list', (
+      tester,
+    ) async {
+      final b = Backend();
+      final extra = [
+        for (var i = 0; i <= maxSingleFetches; i++)
+          {
+            'id': 'x$i',
+            'display_name': 'Extra $i',
+            'ward': 'Ward C',
+            'device_ids': <String>[],
+          },
+      ];
+      b.patients.addAll(extra);
+      b.follows = {
+        'patient_ids': [for (final p in extra) p['id']],
+        'wards': [],
+      };
+      await pumpScreen(tester, b);
+
+      expect(b.listGets, [null]);
+      expect(b.singleGets, isEmpty);
+      // By value: Extra 2 comes before Extra 10.
+      final names = tester
+          .widgetList<Text>(find.byType(Text))
+          .map((t) => t.data)
+          .whereType<String>()
+          .where((n) => n.startsWith('Extra '))
+          .toList();
+      expect(names.take(3), ['Extra 0', 'Extra 1', 'Extra 2']);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a 403 on a ward still reads as not on the staff list', (
+      tester,
+    ) async {
+      // Follows loads; only the parallel ward fetch is refused, so the error
+      // must come through Future.wait as it is.
+      final b = Backend()
+        ..follows = {
+          'patient_ids': [],
+          'wards': ['ICU', 'Ward B'],
+        }
+        ..listReply = http.Response(
+          jsonEncode({
+            'error': 'forbidden',
+            'message': 'not on the staff list',
+          }),
+          403,
+        );
+      await pumpScreen(tester, b);
+
+      expect(find.textContaining("isn't on the staff list"), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('exactly the limit of patients are fetched one by one', (
+      tester,
+    ) async {
+      final b = Backend();
+      final extra = [
+        for (var i = 0; i < maxSingleFetches; i++)
+          {
+            'id': 'x$i',
+            'display_name': 'Extra $i',
+            'ward': 'Ward C',
+            'device_ids': <String>[],
+          },
+      ];
+      b.patients.addAll(extra);
+      b.follows = {
+        'patient_ids': [for (final p in extra) p['id']],
+        'wards': [],
+      };
+      await pumpScreen(tester, b);
+
+      expect(b.listGets, isEmpty);
+      expect(b.singleGets, hasLength(maxSingleFetches));
+      expect(find.text('Extra 0'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final (name, reply) in [
+      ('a 503', http.Response('', 503)),
+      // Kong's reply when no route matches: a 404 that isn't the API's.
+      (
+        'a 404 that is not the API\'s not_found',
+        http.Response(
+          jsonEncode({'message': 'no Route matched with those values'}),
+          404,
+        ),
+      ),
+    ]) {
+      testWidgets('$name on a single patient fails the load', (tester) async {
+        final b = Backend()
+          ..follows = {
+            'patient_ids': ['p3'],
+            'wards': [],
+          }
+          ..singleReplies['p3'] = reply;
+        await pumpScreen(tester, b);
+
+        expect(
+          find.textContaining("Couldn't load your patients"),
+          findsOneWidget,
+        );
+        expect(find.text('Cy'), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('a ward that fails after follows loaded shows the error', (
+      tester,
+    ) async {
+      final b = Backend()
+        ..follows = {
+          'patient_ids': [],
+          'wards': ['ICU'],
+        }
+        ..listReply = http.Response('', 503);
+      await pumpScreen(tester, b);
+
+      expect(b.followsGets, 1);
+      expect(
+        find.textContaining("Couldn't load your patients"),
+        findsOneWidget,
+      );
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('a ward that fails on refresh keeps the cards', (tester) async {
+      final b = Backend()
+        ..follows = {
+          'patient_ids': [],
+          'wards': ['ICU'],
+        };
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: PatientsScreen(api: b.api, createFeed: b.createFeed),
+          ),
+        ),
+      );
+      for (var i = 0; i < 4; i++) {
+        await tester.pump();
+      }
+      b.listReply = http.Response('', 503);
+      await tester.drag(find.text('Al'), const Offset(0, 400));
+      await tester.pumpAndSettle(const Duration(seconds: 1));
+
+      expect(b.followsGets, 2);
+      expect(find.text("Couldn't refresh your patients."), findsOneWidget);
+      expect(find.text('Al'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
   testWidgets(
     'asks the user to choose whom to follow when they follow no one',
     (tester) async {

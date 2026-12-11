@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../api/api_client.dart';
 import '../api/models.dart';
+import '../natural_order.dart';
 
 /// Chooses the wards and patients the user follows: their cards on the
 /// Patients screen, and whose alerts this phone gets. Pops with true once
@@ -45,8 +46,8 @@ class _FollowsScreenState extends State<FollowsScreen> {
       ).wait;
       if (!mounted) return;
       setState(() {
-        _wards = wards..sort((a, b) => a.name.compareTo(b.name));
-        _patients = patients..sort((a, b) => a.name.compareTo(b.name));
+        _wards = wards..sort((a, b) => compareNatural(a.name, b.name));
+        _patients = patients..sort((a, b) => compareNatural(a.name, b.name));
         if (widget.initial == null) {
           _initialWards.addAll(follows.wards);
           _followedWards.addAll(follows.wards);

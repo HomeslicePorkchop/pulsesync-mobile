@@ -163,6 +163,7 @@ void main() {
                         'device_ids': ['d1'],
                       },
                     ],
+                    'next': null,
                   },
           ),
           200,
@@ -173,6 +174,183 @@ void main() {
       expect(p.name, 'p1'); // no display name: the ID
       expect(p.ward, isNull);
       expect(p.deviceIds, ['d1']);
+    });
+
+    Map<String, dynamic> patient(String id) => {
+      'id': id,
+      'display_name': '',
+      'ward': 'w1',
+      'device_ids': <String>[],
+    };
+
+    test('patients follows next through every page (#36)', () async {
+      final client = api((r) async {
+        final after = r.url.queryParameters['after'];
+        return http.Response(
+          jsonEncode(switch (after) {
+            null => {
+              'patients': [patient('p1'), patient('p2')],
+              'next': 'cur 1/2',
+            },
+            'cur 1/2' => {
+              'patients': [patient('p3')],
+              'next': null,
+            },
+            _ => throw StateError('unexpected after=$after'),
+          }),
+          200,
+        );
+      });
+      final ids = [for (final p in await client.patients()) p.id];
+      expect(ids, ['p1', 'p2', 'p3']);
+      expect(requests, hasLength(2));
+      expect(requests.first.url.queryParameters.containsKey('after'), isFalse);
+      expect(requests.last.url.queryParameters['after'], 'cur 1/2');
+    });
+
+    test('patients sends the ward filter on every page', () async {
+      final client = api(
+        (r) async => http.Response(
+          jsonEncode(
+            r.url.queryParameters['after'] == null
+                ? {
+                    'patients': [patient('p1')],
+                    'next': 'c1',
+                  }
+                : {
+                    'patients': [patient('p2')],
+                    'next': null,
+                  },
+          ),
+          200,
+        ),
+      );
+      expect(
+        [for (final p in await client.patients(ward: 'w 1')) p.id],
+        ['p1', 'p2'],
+      );
+      for (final r in requests) {
+        expect(r.url.queryParameters['ward'], 'w 1');
+      }
+      expect(requests.last.url.queryParameters['after'], 'c1');
+    });
+
+    test('patients sends no query when there is nothing to send', () async {
+      await api(
+        (_) async => http.Response(
+          jsonEncode({'patients': <Object>[], 'next': null}),
+          200,
+        ),
+      ).patients();
+      expect(requests.single.url.hasQuery, isFalse);
+    });
+
+    // Each of these replies must fail the call rather than cut the list short.
+    for (final (name, next) in [
+      ('a missing next', const _Missing()),
+      ('a next that is not a string', 5),
+      ('an empty next', ''),
+    ]) {
+      test('patients refuses $name', () async {
+        final client = api(
+          (_) async => http.Response(
+            jsonEncode({
+              'patients': [patient('p1')],
+              if (next is! _Missing) 'next': next,
+            }),
+            200,
+          ),
+        );
+        await expectLater(
+          client.patients(),
+          throwsA(
+            isA<ApiException>().having(
+              (e) => e.message,
+              'message',
+              'the API sent a bad reply',
+            ),
+          ),
+        );
+        expect(requests, hasLength(1));
+      });
+    }
+
+    test('patients refuses a cursor that does not move', () async {
+      final client = api(
+        (_) async => http.Response(
+          jsonEncode({
+            'patients': [patient('p1')],
+            'next': 'again',
+          }),
+          200,
+        ),
+      );
+      await expectLater(client.patients(), throwsA(isA<ApiException>()));
+      expect(requests, hasLength(2));
+    });
+
+    test('patients stops a list that never ends', () async {
+      var n = 0;
+      final client = api(
+        (_) async => http.Response(
+          jsonEncode({'patients': <Object>[], 'next': 'c${n++}'}),
+          200,
+        ),
+      );
+      await expectLater(
+        client.patients(),
+        throwsA(
+          isA<ApiException>().having(
+            (e) => e.message,
+            'message',
+            contains('more than 1000 pages'),
+          ),
+        ),
+      );
+      expect(requests, hasLength(1000));
+    });
+
+    test('patients fails on an error past the first page', () async {
+      final client = api(
+        (r) async => r.url.queryParameters['after'] == null
+            ? http.Response(
+                jsonEncode({
+                  'patients': [patient('p1')],
+                  'next': 'c1',
+                }),
+                200,
+              )
+            : http.Response(
+                jsonEncode({'error': 'busy', 'message': 'try later'}),
+                503,
+                headers: {'retry-after': '7'},
+              ),
+      );
+      await expectLater(
+        client.patients(),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.status, 'status', 503)
+              .having((e) => e.code, 'code', 'busy')
+              .having((e) => e.retryAfter, 'retryAfter', Duration(seconds: 7)),
+        ),
+      );
+    });
+
+    test('patient reads one patient by ID', () async {
+      final client = api(
+        (_) async => http.Response(jsonEncode(patient('p 1')), 200),
+      );
+      expect((await client.patient('p 1')).id, 'p 1');
+      expect(
+        requests.single.url.toString(),
+        'https://api.example.com/gw/v1/patients/p%201',
+      );
+    });
+
+    test('patient refuses a reply that is not an object', () async {
+      final client = api((_) async => http.Response('[]', 200));
+      await expectLater(client.patient('p1'), throwsA(isA<ApiException>()));
     });
 
     test('history asks from a time, in UTC', () async {
@@ -256,4 +434,9 @@ void main() {
       expect(h.points.single.vitals[VitalKey.heartRate]!.avg, 70);
     },
   );
+}
+
+/// Marks a field left out of a reply.
+class _Missing {
+  const _Missing();
 }
