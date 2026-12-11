@@ -51,3 +51,9 @@ Map<String, dynamic> pushFor(Alert alert, {String to = 'nurse-a'}) => {
   'user_id': to,
   'alert': base64.encode(alert.writeToBuffer()),
 };
+
+/// A device-disconnect alert as the alert service pushes it: the backend
+/// raises them as warnings (pulsesync-backend `internal/workers/heartbeat.go`).
+Alert disconnectAlert({String id = 'disconnect-1'}) => pushedAlert(id: id)
+  ..metric = Metric.METRIC_DEVICE_CONNECTION
+  ..severity = Severity.SEVERITY_WARNING;

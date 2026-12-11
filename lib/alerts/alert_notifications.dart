@@ -7,7 +7,10 @@ import 'alert_text.dart';
 /// Shows an alert as a notification. Tapping one opens the alert, whose ID
 /// is the notification's payload.
 abstract class AlertDisplay {
-  Future<void> show(Alert alert);
+  /// Shows alert. [inBurst]: it's a disconnect shortly after another (see
+  /// `disconnectBurstWindow`), so updating the shared disconnect
+  /// notification needn't sound again while it's still showing.
+  Future<void> show(Alert alert, {bool inBurst = false});
 
   /// Removes every alert notification, as when the user signs out.
   Future<void> cancelAll();
@@ -66,16 +69,28 @@ class LocalNotificationsDisplay implements AlertDisplay {
   Future<void> cancelAll() => _plugin.cancelAll();
 
   @override
-  Future<void> show(Alert alert) async {
+  Future<void> show(Alert alert, {bool inBurst = false}) async {
+    // Android shows about 50 notifications per app and silently drops the
+    // rest, so one notification per disconnect let a burst of them (one per
+    // device after a network or server blip) hide the critical alerts that
+    // came next (#38). All disconnects share one notification instead, each
+    // replacing the last; vitals alerts keep one each.
+    final disconnect = isDisconnect(alert);
     await _plugin.show(
-      id: notificationId(alert.alertId),
+      id: disconnect ? disconnectNotificationId : notificationId(alert.alertId),
       title: alertTitle(alert),
-      body: alertBody(alert),
+      body: disconnect ? disconnectNotificationBody : alertBody(alert),
+      // A tap opens the latest disconnect alert.
       payload: alert.alertId,
       notificationDetails: NotificationDetails(
         android: _androidDetails(
           category: AndroidNotificationCategory.alarm,
           when: alert.hops.receivedAt.toDateTime().millisecondsSinceEpoch,
+          // Within a burst, an update to the showing notification is silent,
+          // rather than sounding for every device. Only within a burst: a
+          // notification left in the shade must not mute a disconnect that
+          // comes later on its own.
+          onlyAlertOnce: disconnect && inBurst,
         ),
       ),
     );
@@ -102,6 +117,7 @@ class LocalNotificationsDisplay implements AlertDisplay {
     bool setAsGroupSummary = false,
     AndroidNotificationCategory? category,
     int? when,
+    bool onlyAlertOnce = false,
   }) => AndroidNotificationDetails(
     criticalAlertsChannel.id,
     criticalAlertsChannel.name,
@@ -125,6 +141,7 @@ class LocalNotificationsDisplay implements AlertDisplay {
     // redaction: revisit it in #39 before patient details go in the text.
     visibility: NotificationVisibility.private,
     when: when,
+    onlyAlertOnce: onlyAlertOnce,
   );
 }
 
@@ -134,6 +151,15 @@ const alertsGroupKey = 'com.pulsesync.pulsesync_mobile.ALERTS';
 /// The group summary's notification ID. [notificationId] is never negative,
 /// so no alert can take it.
 const groupSummaryId = -1;
+
+/// The one notification every disconnect alert shares (#38). Negative, so no
+/// vitals alert's [notificationId] can take it.
+const disconnectNotificationId = -2;
+
+/// The shared disconnect notification's text: it may stand for several
+/// devices, so it names none.
+const disconnectNotificationBody =
+    "One or more patients' devices stopped sending; check the dashboard";
 
 /// A stable notification ID for an alert ID (FNV-1a, 31 bits), so a repeat
 /// delivery replaces the notification rather than adding one.
